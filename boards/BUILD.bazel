@@ -38,6 +38,12 @@ alias(
 )
 
 alias(
+    name = "rpi5",
+    actual = "//boards/rpi5",
+    visibility = [":board_users"],
+)
+
+alias(
     name = "vim3",
     actual = "//boards/vim3",
     visibility = [":board_users"],

@@ -194,6 +194,22 @@ fuchsia_product_bundle(
 )
 
 ###
+# rpi5
+
+fuchsia_product(
+    name = "image.rpi5",
+    board_config = "//boards:rpi5",
+    platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_bringup",
+    product_config = ":product_config",
+)
+
+fuchsia_product_bundle(
+    name = "product_bundle.rpi5",
+    main = ":image.rpi5",
+    product_bundle_name = "bringup.rpi5",
+)
+
+###
 # riscv64
 
 fuchsia_product(

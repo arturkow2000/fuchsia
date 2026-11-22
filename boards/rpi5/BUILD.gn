@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/assembly/bazel_board_configuration.gni")
+import("//build/bazel/bazel_inputs.gni")
+import("//build/zbi/kernel_cmdline.gni")
+import("//build/zbi/zbi.gni")
+
+assert(current_toolchain == default_toolchain,
+       "The rpi5 board can only be defined in the default toolchain.")
+assert(current_cpu == "arm64",
+       "The rpi5 board can only be defined in an arm64 toolchain.")
+
+bazel_board_configuration("rpi5") {
+  bazel_board_configuration_target = "//boards/rpi5"
+  deps = [ ":rpi5.bazel_input" ]
+}
+
+# GN-built inputs consumed by the Bazel board configuration.
+group("rpi5.bazel_input") {
+  deps = [ ":kernel_cmdline_zbi.bazel_input" ]
+}
+
+kernel_cmdline("kernel_cmdline") {
+  args = []
+}
+
+# Board-specific kernel command line, as a partial ZBI for the board
+# configuration's `zbi_extra_items`.
+zbi("kernel_cmdline_zbi") {
+  cpu = ""
+  compress = false
+  deps = [ ":kernel_cmdline" ]
+}
+
+_kernel_cmdline_zbi_outputs = get_target_outputs(":kernel_cmdline_zbi")
+
+bazel_input_file("kernel_cmdline_zbi.bazel_input") {
+  generator = ":kernel_cmdline_zbi"
+
+  # Only the ZBI itself, not the JSON description `zbi()` also produces.
+  outputs = [ _kernel_cmdline_zbi_outputs[0] ]
+}

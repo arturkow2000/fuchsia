@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "@rules_fuchsia//fuchsia:assembly.bzl",
+    "fuchsia_partitions_configuration",
+)
+
+package(
+    default_applicable_licenses = ["//:license"],
+    default_visibility = ["//visibility:public"],
+)
+
+# No flashable partitions yet: during bring-up the ZBI is netbooted.
+fuchsia_partitions_configuration(
+    name = "rpi5",
+    hardware_revision = "rpi5",
+    partitions = [],
+)

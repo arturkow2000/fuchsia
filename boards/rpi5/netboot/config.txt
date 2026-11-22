@@ -1,0 +1,23 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Raspberry Pi 5 firmware configuration for netbooting Fuchsia, fetched over
+# TFTP by the EEPROM bootloader. Staged by ./deploy.sh.
+
+# Zircon's Linux arm64 boot shim (it has an arm64 Image header). It takes the
+# ZBI from /chosen linux,initrd-start/end, which the firmware fills in from
+# `initramfs`, and the kernel console from /chosen stdout-path (uart10, the
+# 3-pin debug connector).
+kernel=linux-arm64-boot-shim.bin
+
+# Load the ZBI at a fixed address instead of `followkernel`: the shim's
+# image_size (including BSS, zeroed at startup) is larger than its file, so
+# keep the ZBI well clear of it.
+initramfs fuchsia.zbi 0x04000000
+
+# Don't insist on a Linux-looking boot partition.
+os_check=0
+
+# Firmware (start.elf stage) logging on the debug UART.
+uart_2ndstage=1

@@ -1,0 +1,35 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "build_info_version")
+load(
+    "@rules_fuchsia//fuchsia:assembly.bzl",
+    "fuchsia_board_configuration",
+)
+
+package(
+    default_applicable_licenses = ["//:license"],
+    default_visibility = ["//visibility:public"],
+)
+
+# Raspberry Pi 5 (BCM2712 + RP1).
+#
+# No drivers yet. The kernel console is the debug UART (uart10, PL011), which
+# the Linux arm64 boot shim picks up from the firmware devicetree's
+# `stdout-path`. See ./netboot for how to boot this board.
+fuchsia_board_configuration(
+    name = "rpi5",
+    board_name = "rpi5",
+    hardware_info = {
+        "name": "rpi5",
+    },
+    kernel = {
+        # Keep a panic on the console instead of rebooting into another
+        # netboot.
+        "halt_on_panic": True,
+    },
+    partitions_configuration = "//boards/partitions/rpi5",
+    version = build_info_version,
+    zbi_extra_items = ["@gn_targets//boards/rpi5:kernel_cmdline_zbi"],
+)
