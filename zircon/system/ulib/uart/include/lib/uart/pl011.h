@@ -179,7 +179,16 @@ struct Driver : public DriverBase<Driver, ZBI_KERNEL_DRIVER_PL011_UART, zbi_dcfg
 
   template <class IoProvider>
   bool TxReady(IoProvider& io) {
-    return FlagRegister::Get().ReadFrom(io.io()).tx_fifo_empty();
+    return !FlagRegister::Get().ReadFrom(io.io()).tx_fifo_full();
+  }
+
+  // Returns true if all previously written output has been transmitted, i.e.
+  // the TX FIFO is empty and the UART is no longer busy shifting out the last
+  // character.
+  template <class IoProvider>
+  bool TxDrained(IoProvider& io) {
+    auto fr = FlagRegister::Get().ReadFrom(io.io());
+    return fr.tx_fifo_empty() && !fr.busy();
   }
 
   template <class IoProvider, typename It1, typename It2>

@@ -27,14 +27,14 @@ TEST(Pl011Tests, HelloWorld) {
       .ExpectRead(uint16_t{0b0000'0000'0110'0000}, 0x2C)   // Read state from LCR
       .ExpectWrite(uint16_t{0b0000'0000'0111'0000}, 0x2C)  // Writeback with FIFO enabled
       .ExpectWrite(uint16_t{0b0001'0000'0001}, 0x30)       // Init
-      .ExpectRead(uint16_t{0b1000'0000}, 0x18)             // TxReady -> true
+      .ExpectRead(uint16_t{0b1000'0000}, 0x18)             // TxReady -> true (FIFO empty)
       .ExpectWrite(uint16_t{'h'}, 0)                       // Write
-      .ExpectRead(uint16_t{0b0000'0000}, 0x18)             // TxReady -> false
-      .ExpectRead(uint16_t{0b1000'0000}, 0x18)             // TxReady -> true
+      .ExpectRead(uint16_t{0b0010'0000}, 0x18)             // TxReady -> false (FIFO full)
+      .ExpectRead(uint16_t{0b0000'0000}, 0x18)             // TxReady -> true (FIFO not full)
       .ExpectWrite(uint16_t{'i'}, 0)                       // Write
-      .ExpectRead(uint16_t{0b1000'0000}, 0x18)             // TxReady -> true
+      .ExpectRead(uint16_t{0b0000'0000}, 0x18)             // TxReady -> true (FIFO not full)
       .ExpectWrite(uint16_t{'\r'}, 0)                      // Write
-      .ExpectRead(uint16_t{0b1000'0000}, 0x18)             // TxReady -> true
+      .ExpectRead(uint16_t{0b0000'0000}, 0x18)             // TxReady -> true (FIFO not full)
       .ExpectWrite(uint16_t{'\n'}, 0);                     // Write
 
   driver.Init();
@@ -64,6 +64,24 @@ TEST(Pl011Tests, Read) {
   EXPECT_EQ(2, driver.Write("?\n"));
   EXPECT_EQ(uint8_t{'q'}, driver.Read());
   EXPECT_EQ(uint8_t{'\r'}, driver.Read());
+}
+
+TEST(Pl011Tests, TxDrained) {
+  SimpleTestDriver driver(kTestConfig);
+
+  driver.io()
+      .mock()
+      .ExpectRead(uint16_t{0b0000'0000'0110'0000}, 0x2C)   // Read state from LCR
+      .ExpectWrite(uint16_t{0b0000'0000'0111'0000}, 0x2C)  // Writeback with FIFO enabled
+      .ExpectWrite(uint16_t{0b0001'0000'0001}, 0x30)       // Init
+      .ExpectRead(uint16_t{0b0000'1000}, 0x18)             // TxDrained (FIFO not empty, busy)
+      .ExpectRead(uint16_t{0b1000'1000}, 0x18)             // TxDrained (FIFO empty, busy)
+      .ExpectRead(uint16_t{0b1000'0000}, 0x18);            // TxDrained (FIFO empty, not busy)
+
+  driver.Init();
+  EXPECT_FALSE(driver.TxDrained());
+  EXPECT_FALSE(driver.TxDrained());
+  EXPECT_TRUE(driver.TxDrained());
 }
 
 // Helper for initializing the driver.
