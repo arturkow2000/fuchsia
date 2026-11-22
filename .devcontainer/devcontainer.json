@@ -1,0 +1,90 @@
+// For format details, see https://aka.ms/devcontainer.json. For config options, see the
+// README at: https://github.com/devcontainers/templates/tree/main/src/debian
+{
+	"name": "Fuchsia RPi5",
+	// Built with: nix run .#devcontainer.useNixSnapshotter.copyToDockerDaemon
+	// (or .#devcontainer.copyToDockerDaemon without nix-snapshotter).
+	"image": "fuchsia-rpi5:latest",
+	"customizations": {
+		"vscode": {
+			"extensions": [
+				"anthropic.claude-code",
+				"BazelBuild.vscode-bazel",
+				"fuchsia-authors.vscode-fuchsia",
+				"fuchsia-authors.language-fidl",
+				"golang.go",
+				"rust-lang.rust-analyzer",
+				"ms-python.python",
+				"ms-python.mypy-type-checker",
+				"ms-python.black-formatter",
+				"detachhead.basedpyright",
+				"google.gn",
+				"llvm-vs-code-extensions.vscode-clangd",
+				"akiramiyakoda.cppincludeguard",
+				"mrmlnc.vscode-json5",
+				"ryanluker.vscode-coverage-gutters",
+			]
+		}
+	},
+	"runArgs": [
+		// shac (fx format-code / fx lint) runs tools in nsjail, which needs user
+		// namespaces (blocked by Docker's default seccomp profile) and a fresh
+		// procfs. The kernel only allows the latter if nothing is mounted over
+		// files in the container's /proc: drop Docker's masked paths. Note that
+		// the NVIDIA CDI device below mounts over /proc/driver/nvidia/params,
+		// which also blocks it.
+		"--security-opt=seccomp=unconfined",
+		"--security-opt=systempaths=unconfined",
+		// KVM for ffx emu / QEMU.
+		"--device=/dev/kvm",
+		// RPi debug probe + CP210x. Requires host to create nodes at /dev/fuchsia-rpi5 (no symlinks!)
+		// so it works with bind mounted /dev/fuchsia-rpi5.
+		"--mount=type=bind,source=/dev/fuchsia-rpi5,destination=/dev/fuchsia-rpi5",
+		"--device-cgroup-rule=c 166:* rw",
+		"--device-cgroup-rule=c 188:* rw",
+		// cgroup rules allow access to any usb serial device, deny mknod, host-managed /dev/fuchsia-rpi5
+		// is the only gateway.
+		"--cap-drop=MKNOD",
+		// GPUs through CDI (requires CDIs present on host, comment out if not supported).
+		//"--device=nvidia.com/gpu=all",
+		"--device=amd.com/gpu=all",
+		"--mount=type=volume,source=claude-fuchsia-rpi5,destination=/home/vscode/.claude",
+		// Bazel output base + bazelisk/repository caches (Fuchsia SDK, clang,
+		// product bundles are several GB), keep them across container rebuilds.
+		"--mount=type=volume,source=fuchsia-rpi5-cache,destination=/home/vscode/.cache",
+		// For netbooting rpi5, requires tftp server on the host
+		"--mount=type=bind,source=/var/lib/tftpboot/rpi5,destination=/tftpboot",
+		"--mount=type=bind,source=/run/media/maia/Samsung/fuchsia/fuchsia,destination=/workspaces/fuchsia-src",
+		// ccache storage for GN/Ninja C++ compiles (host dir must exist and be
+		// writable by the container user).
+		"--mount=type=bind,source=/mnt/Toshiba/ccache-fuchsia,destination=/ccache",
+		"--mount=type=bind,source=/run/media/maia/Samsung/fuchsia/fuchsia-rpi5,destination=/workspaces/fuchsia-rpi5"
+	],
+	// Fresh named volumes are root-owned.
+	"postCreateCommand": {
+		"ownership": "sudo chown vscode:vscode /home/vscode/.claude /home/vscode/.cache",
+		"telemetry_fx": "fx metrics disable",
+		"telemetry_ffx": "ffx config analytics disable"
+	},
+	"waitFor": "postCreateCommand",
+	"containerEnv": {
+		"CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
+		// `fx set` auto-enables use_ccache when this points to an existing dir.
+		"CCACHE_DIR": "/ccache",
+		// Default 5G is far too small for a Fuchsia build.
+		"CCACHE_MAXSIZE": "50G"
+	},
+	"remoteEnv": {
+		"CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}",
+		// shac's nsjail sandbox (fx format-code / fx lint) bind-mounts each PATH
+		// entry but not /nix/store as a whole. Prebuilt glibc tools run through
+		// nix-ld, whose loader symlinks resolve into /nix/store, so make sure it
+		// gets mounted.
+		"PATH": "${containerEnv:PATH}:${containerWorkspaceFolder}/.jiri_root/bin:/nix/store"
+	},
+	// Workaround for https://github.com/arturkow2000/nix-devcontainer/issues/1
+	"updateRemoteUserUID": false,
+	"hostRequirements": {
+		"gpu": "optional"
+	}
+}
