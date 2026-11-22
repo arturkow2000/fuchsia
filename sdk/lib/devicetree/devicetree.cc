@@ -221,7 +221,7 @@ std::optional<RangesProperty> RangesProperty::Create(uint32_t num_address_cells,
                                                      uint32_t num_size_cells,
                                                      uint32_t num_parent_address_cells,
                                                      ByteView bytes) {
-  if (num_address_cells > 2 || num_size_cells > 2) {
+  if (num_address_cells > 2 || num_size_cells > 2 || num_parent_address_cells > 2) {
     return std::nullopt;
   }
 
@@ -229,7 +229,7 @@ std::optional<RangesProperty> RangesProperty::Create(uint32_t num_address_cells,
       (sizeof(uint32_t) * (num_address_cells + num_size_cells + num_parent_address_cells))) {
     return std::nullopt;
   }
-  return RangesProperty(bytes, num_address_cells, num_size_cells, num_parent_address_cells);
+  return RangesProperty(bytes, num_address_cells, num_parent_address_cells, num_size_cells);
 }
 
 std::optional<RangesProperty> RangesProperty::Create(const PropertyDecoder& decoder,

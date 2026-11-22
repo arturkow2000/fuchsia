@@ -1101,6 +1101,71 @@ TEST(RangesPropertyTest, Accessors) {
   EXPECT_EQ(range_2.length(), 18);
 }
 
+// Parent address and length with different cell counts, so that mixing up
+// their order is detectable. Layout as in BCM2712 (Raspberry Pi 5):
+//   soc { #address-cells = <1>; #size-cells = <1>;
+//         ranges = <0x0 0x10 0x0 0x80000000>; }   // under a root with #address-cells = <2>
+TEST(RangesPropertyTest, ParentAddressAndLengthCellsDiffer) {
+  struct Range {
+    std::array<uint32_t, 1> child;
+    std::array<uint32_t, 2> parent;
+    std::array<uint32_t, 1> length;
+  };
+  static_assert(std::has_unique_object_representations_v<Range>);
+  static_assert(sizeof(Range) == 16);
+
+  std::array<Range, 1> data = {
+      Range{
+          .child = {byte_swap(0x0)},
+          .parent = {byte_swap(0x10), byte_swap(0x0)},
+          .length = {byte_swap(0x80000000)},
+      },
+  };
+
+  devicetree::ByteView view(reinterpret_cast<uint8_t*>(data.data()), data.size() * sizeof(Range));
+  auto ranges_property = devicetree::RangesProperty::Create(1, 1, 2, view);
+  ASSERT_TRUE(ranges_property);
+  auto ranges = *ranges_property;
+
+  ASSERT_EQ(ranges.size(), 1u);
+  EXPECT_EQ(ranges[0].child_bus_address(), uint64_t{0x0});
+  EXPECT_EQ(ranges[0].parent_bus_address(), uint64_t{0x10'0000'0000});
+  EXPECT_EQ(ranges[0].length(), uint64_t{0x8000'0000});
+
+  EXPECT_EQ(ranges.TranslateChildAddress(0x7d00'1000), 0x10'7d00'1000);
+  EXPECT_FALSE(ranges.TranslateChildAddress(0x8000'0000));
+}
+
+TEST(RangesPropertyTest, LengthWiderThanParentAddress) {
+  struct Range {
+    std::array<uint32_t, 1> child;
+    std::array<uint32_t, 1> parent;
+    std::array<uint32_t, 2> length;
+  };
+  static_assert(std::has_unique_object_representations_v<Range>);
+  static_assert(sizeof(Range) == 16);
+
+  std::array<Range, 1> data = {
+      Range{
+          .child = {byte_swap(0x1000)},
+          .parent = {byte_swap(0x8000)},
+          .length = {byte_swap(0x1), byte_swap(0x0)},
+      },
+  };
+
+  devicetree::ByteView view(reinterpret_cast<uint8_t*>(data.data()), data.size() * sizeof(Range));
+  auto ranges_property = devicetree::RangesProperty::Create(1, 2, 1, view);
+  ASSERT_TRUE(ranges_property);
+  auto ranges = *ranges_property;
+
+  ASSERT_EQ(ranges.size(), 1u);
+  EXPECT_EQ(ranges[0].child_bus_address(), uint64_t{0x1000});
+  EXPECT_EQ(ranges[0].parent_bus_address(), uint64_t{0x8000});
+  EXPECT_EQ(ranges[0].length(), uint64_t{0x1'0000'0000});
+
+  EXPECT_EQ(ranges.TranslateChildAddress(0x1234), 0x8234);
+}
+
 TEST(RangesPropertyTest, AddressTranslation) {
   struct Range {
     std::array<uint32_t, 1> child;
