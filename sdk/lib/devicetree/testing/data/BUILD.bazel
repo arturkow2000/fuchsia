@@ -55,6 +55,16 @@ dtb(
 )
 
 dtb(
+    name = "arm_gic2_ranges",
+    srcs = ["synthetic/arm_gic2_ranges.dts"],
+)
+
+dtb(
+    name = "arm_gic3_ranges",
+    srcs = ["synthetic/arm_gic3_ranges.dts"],
+)
+
+dtb(
     name = "arm_idle_states",
     srcs = ["synthetic/arm_idle_states.dts"],
 )
@@ -333,7 +343,9 @@ host_test_data_files(
         "sifive-hifive-unmatched.dtb",
         "vision-five-2.dtb",
         ":arm_gic2_no_msi",
+        ":arm_gic2_ranges",
         ":arm_gic3_four_stride",
+        ":arm_gic3_ranges",
         ":arm_gic3_stride",
         ":arm_gic3_subsumed_stride",
         ":arm_idle_states",
@@ -410,7 +422,9 @@ resource(
         "sifive-hifive-unmatched.dtb",
         "vision-five-2.dtb",
         ":arm_gic2_no_msi",
+        ":arm_gic2_ranges",
         ":arm_gic3_four_stride",
+        ":arm_gic3_ranges",
         ":arm_gic3_stride",
         ":arm_gic3_subsumed_stride",
         ":arm_idle_states",

@@ -45,6 +45,14 @@ class SyntheticDevicetreeTest {
     loaded_dtb = LoadDtb("arm_gic3_subsumed_stride.dtb");
     ASSERT_TRUE(loaded_dtb.is_ok(), "%s", loaded_dtb.error_value().c_str());
     arm_gic3_subsumed_stride_ = std::move(loaded_dtb).value();
+
+    loaded_dtb = LoadDtb("arm_gic2_ranges.dtb");
+    ASSERT_TRUE(loaded_dtb.is_ok(), "%s", loaded_dtb.error_value().c_str());
+    arm_gic2_ranges_ = std::move(loaded_dtb).value();
+
+    loaded_dtb = LoadDtb("arm_gic3_ranges.dtb");
+    ASSERT_TRUE(loaded_dtb.is_ok(), "%s", loaded_dtb.error_value().c_str());
+    arm_gic3_ranges_ = std::move(loaded_dtb).value();
   }
 
   static void TearDownTestSuite() {
@@ -53,6 +61,8 @@ class SyntheticDevicetreeTest {
     arm_gic3_four_stride_ = std::nullopt;
     arm_gic3_stride_ = std::nullopt;
     arm_gic3_subsumed_stride_ = std::nullopt;
+    arm_gic2_ranges_ = std::nullopt;
+    arm_gic3_ranges_ = std::nullopt;
   }
 
   auto empty_fdt() { return empty_dtb_->fdt(); }
@@ -60,6 +70,8 @@ class SyntheticDevicetreeTest {
   auto arm_gic3_stride() { return arm_gic3_stride_->fdt(); }
   auto arm_gic3_four_stride() { return arm_gic3_four_stride_->fdt(); }
   auto arm_gic3_subsumed_stride() { return arm_gic3_subsumed_stride_->fdt(); }
+  auto arm_gic2_ranges() { return arm_gic2_ranges_->fdt(); }
+  auto arm_gic3_ranges() { return arm_gic3_ranges_->fdt(); }
 
  private:
   static std::optional<LoadedDtb> empty_dtb_;
@@ -67,6 +79,8 @@ class SyntheticDevicetreeTest {
   static std::optional<LoadedDtb> arm_gic3_stride_;
   static std::optional<LoadedDtb> arm_gic3_four_stride_;
   static std::optional<LoadedDtb> arm_gic3_subsumed_stride_;
+  static std::optional<LoadedDtb> arm_gic2_ranges_;
+  static std::optional<LoadedDtb> arm_gic3_ranges_;
 };
 
 // Devicetree Test fixture that provides members to existing ARM dtbs.

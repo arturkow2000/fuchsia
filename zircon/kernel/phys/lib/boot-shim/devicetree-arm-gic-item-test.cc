@@ -234,6 +234,114 @@ TEST_F(ArmDevicetreeGicItemTest, GicV3FourStride) {
   ASSERT_TRUE(present, "ZBI Driver for GIC V3 missing.");
 }
 
+// GIC behind a bus whose `ranges` maps child address 0x0 to 0x10_0000_0000.
+// Both the driver config and the MMIO ranges reported to the observer (which
+// become PERIPHERAL ranges) must use the translated addresses.
+TEST_F(ArmDevicetreeGicItemTest, GicV2WithRangesTranslation) {
+  constexpr auto kExpectedMmio = std::to_array<boot_shim::MmioRange>({
+      {
+          .address = 0x10'0800'0000,
+          .size = 0x10000,
+      },
+      {
+          .address = 0x10'0801'0000,
+          .size = 0x10000,
+      },
+      {
+          .address = 0x10'0803'0000,
+          .size = 0x10000,
+      },
+      {
+          .address = 0x10'0804'0000,
+          .size = 0x10000,
+      },
+      // MSI frame, child of the GIC node.
+      {
+          .address = 0x10'0802'0000,
+          .size = 0x1000,
+      },
+  });
+
+  std::array<std::byte, 256> image_buffer;
+  zbitl::Image<std::span<std::byte>> image(image_buffer);
+  ASSERT_TRUE(image.clear().is_ok());
+
+  auto fdt = arm_gic2_ranges();
+  boot_shim::DevicetreeBootShim<boot_shim::ArmDevicetreeGicItem> shim("test", fdt);
+  shim.set_mmio_observer(get_mmio_observer());
+
+  ASSERT_TRUE(shim.Init());
+  boot_shim::testing::CheckMmioRanges(mmio_ranges(), kExpectedMmio);
+  EXPECT_TRUE(shim.AppendItems(image).is_ok());
+
+  // Look for a gic 2 driver.
+  bool present = false;
+  for (auto [header, payload] : image) {
+    if (header->type == ZBI_TYPE_KERNEL_DRIVER && header->extra == ZBI_KERNEL_DRIVER_ARM_GIC_V2) {
+      present = true;
+      ASSERT_GE(payload.size(), sizeof(zbi_dcfg_arm_gic_v2_driver_t));
+      auto* dcfg = reinterpret_cast<zbi_dcfg_arm_gic_v2_driver_t*>(payload.data());
+      EXPECT_EQ(dcfg->mmio_phys, 0x10'0800'0000);
+      EXPECT_EQ(dcfg->msi_frame_phys, 0x10'0802'0000);
+      EXPECT_EQ(dcfg->gicd_offset, 0x00000);
+      EXPECT_EQ(dcfg->gicc_offset, 0x10000);
+      EXPECT_EQ(dcfg->gich_offset, 0x30000);
+      EXPECT_EQ(dcfg->gicv_offset, 0x40000);
+      EXPECT_EQ(dcfg->ipi_base, 0x0);
+      EXPECT_TRUE(dcfg->use_msi);
+      EXPECT_FALSE(dcfg->optional);
+      break;
+    }
+  }
+  image.ignore_error();
+  ASSERT_TRUE(present, "ZBI Driver for GIC V2 missing.");
+}
+
+TEST_F(ArmDevicetreeGicItemTest, GicV3WithRangesTranslation) {
+  constexpr auto kExpectedMmio = std::to_array<boot_shim::MmioRange>({
+      {
+          .address = 0x10'0800'0000,
+          .size = 0x10000,
+      },
+      // Reflects the GICR base and aggregate stride (4 regions)
+      {
+          .address = 0x10'0810'0000,
+          .size = 0x80000,
+      },
+  });
+
+  std::array<std::byte, 256> image_buffer;
+  zbitl::Image<std::span<std::byte>> image(image_buffer);
+  ASSERT_TRUE(image.clear().is_ok());
+
+  auto fdt = arm_gic3_ranges();
+  boot_shim::DevicetreeBootShim<boot_shim::ArmDevicetreeGicItem> shim("test", fdt);
+  shim.set_mmio_observer(get_mmio_observer());
+
+  ASSERT_TRUE(shim.Init());
+  boot_shim::testing::CheckMmioRanges(mmio_ranges(), kExpectedMmio);
+  EXPECT_TRUE(shim.AppendItems(image).is_ok());
+
+  // Look for a gic 3 driver.
+  bool present = false;
+  for (auto [header, payload] : image) {
+    if (header->type == ZBI_TYPE_KERNEL_DRIVER && header->extra == ZBI_KERNEL_DRIVER_ARM_GIC_V3) {
+      present = true;
+      ASSERT_GE(payload.size(), sizeof(zbi_dcfg_arm_gic_v3_driver_t));
+      auto* dcfg = reinterpret_cast<zbi_dcfg_arm_gic_v3_driver_t*>(payload.data());
+      EXPECT_EQ(dcfg->mmio_phys, 0x10'0800'0000);
+      EXPECT_EQ(dcfg->gicd_offset, 0x0);
+      EXPECT_EQ(dcfg->gicr_offset, 0x0100000);
+      EXPECT_EQ(dcfg->gicr_stride, 0x20000);
+      EXPECT_EQ(dcfg->ipi_base, 0x0);
+      EXPECT_FALSE(dcfg->optional);
+      break;
+    }
+  }
+  image.ignore_error();
+  ASSERT_TRUE(present, "ZBI Driver for GIC V3 missing.");
+}
+
 TEST_F(ArmDevicetreeGicItemTest, GicV3SubsumedStride) {
   constexpr auto kExpectedMmio = std::to_array<boot_shim::MmioRange>({
       {

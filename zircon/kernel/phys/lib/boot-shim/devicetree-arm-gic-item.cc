@@ -57,6 +57,18 @@ struct GicV2Regs {
 // real world, if ever needed then this
 // constexpr std::string_view kMemoryRegion = "region";
 
+// Returns the MMIO range of `reg`, placed at `translated_address`.
+//
+// `reg` addresses are relative to the parent bus, so the caller must first
+// translate them into the root node's address space with
+// `PropertyDecoder::TranslateAddress`, as for the driver config. MMIO ranges
+// reported to the observer become PERIPHERAL memory ranges, which the kernel
+// treats as physical addresses, so they must not use the untranslated `reg`
+// address.
+MmioRange MmioRangeAt(uint64_t translated_address, const devicetree::RegPropertyElement& reg) {
+  return {.address = translated_address, .size = static_cast<size_t>(reg.size().value_or(0))};
+}
+
 }  // namespace
 devicetree::ScanState ArmDevicetreeGicItem::HandleGicChildNode(
     const devicetree::NodePath& path, const devicetree::PropertyDecoder& decoder) {
@@ -78,9 +90,9 @@ devicetree::ScanState ArmDevicetreeGicItem::HandleGicChildNode(
         return;
       }
 
-      (*mmio_observer_)(MmioRangeFrom((*reg)[0]));
       uint64_t base_address = *(*reg)[0].address();
       if (auto root_address = decoder.TranslateAddress(base_address)) {
+        (*mmio_observer_)(MmioRangeAt(*root_address, (*reg)[0]));
         dcfg.use_msi = true;
         dcfg.msi_frame_phys = *root_address;
       } else {
@@ -117,6 +129,7 @@ devicetree::ScanState ArmDevicetreeGicItem::HandleGicV3(
   auto [redistributor_regions] = decoder.FindProperties("#redistributor-regions");
 
   zbi_dcfg_arm_gic_v3_driver_t dcfg{};
+  std::optional<uint64_t> gicr_root_address;
 
   if (reg.size() > 1) {
     auto gicd = decoder.TranslateAddress(*reg[GicV3Regs::kGicd].address());
@@ -130,7 +143,8 @@ devicetree::ScanState ArmDevicetreeGicItem::HandleGicV3(
       OnError("GIC v3: GICR address translation failed.");
       return devicetree::ScanState::kDone;
     }
-    (*mmio_observer_)(MmioRangeFrom(reg[GicV3Regs::kGicd]));
+    gicr_root_address = gicr;
+    (*mmio_observer_)(MmioRangeAt(*gicd, reg[GicV3Regs::kGicd]));
     dcfg.mmio_phys = std::min(*gicd, *gicr);
     dcfg.gicr_offset = *gicr - dcfg.mmio_phys;
     dcfg.gicd_offset = *gicd - dcfg.mmio_phys;
@@ -169,12 +183,13 @@ devicetree::ScanState ArmDevicetreeGicItem::HandleGicV3(
   // rather than one per-cpu.  They instead ensure the reg for the GICR includes
   // all the redistributors within its range.  We observe the larger of the
   // definitions for MmioRange purposes.
+  const uint64_t gicr_address = gicr_root_address.value_or(reg[GicV3Regs::kGicr].address().value());
   if (reg[GicV3Regs::kGicr].size() > dcfg.gicr_stride * regions) {
-    (*mmio_observer_)(MmioRangeFrom(reg[GicV3Regs::kGicr]));
+    (*mmio_observer_)(MmioRangeAt(gicr_address, reg[GicV3Regs::kGicr]));
   } else {
     const size_t total_size = static_cast<size_t>(dcfg.gicr_stride * regions);
     const MmioRange range = {
-        .address = reg[GicV3Regs::kGicr].address().value(),
+        .address = gicr_address,
         .size = total_size,
     };
     (*mmio_observer_)(range);
@@ -221,8 +236,8 @@ devicetree::ScanState ArmDevicetreeGicItem::HandleGicV2(
       OnError("GIC v2: Failed to translate gicc address.");
       return devicetree::ScanState::kDone;
     }
-    (*mmio_observer_)(MmioRangeFrom(reg[GicV2Regs::kGicd]));
-    (*mmio_observer_)(MmioRangeFrom(reg[GicV2Regs::kGicc]));
+    (*mmio_observer_)(MmioRangeAt(*gicd, reg[GicV2Regs::kGicd]));
+    (*mmio_observer_)(MmioRangeAt(*gicc, reg[GicV2Regs::kGicc]));
     dcfg.mmio_phys = std::min(*gicd, *gicc);
     dcfg.gicd_offset = *gicd - dcfg.mmio_phys;
     dcfg.gicc_offset = *gicc - dcfg.mmio_phys;
@@ -257,8 +272,8 @@ devicetree::ScanState ArmDevicetreeGicItem::HandleGicV2(
     uint64_t min_mmio_phys = std::min(dcfg.mmio_phys, std::min(*gicv, *gich));
 
     // Need to recalculate offsets from new minimal address.
-    (*mmio_observer_)(MmioRangeFrom(reg[GicV2Regs::kGich]));
-    (*mmio_observer_)(MmioRangeFrom(reg[GicV2Regs::kGicv]));
+    (*mmio_observer_)(MmioRangeAt(*gich, reg[GicV2Regs::kGich]));
+    (*mmio_observer_)(MmioRangeAt(*gicv, reg[GicV2Regs::kGicv]));
     if (min_mmio_phys != dcfg.mmio_phys) {
       dcfg.gicd_offset = dcfg.gicd_offset + dcfg.mmio_phys - min_mmio_phys;
       dcfg.gicc_offset = dcfg.gicc_offset + dcfg.mmio_phys - min_mmio_phys;

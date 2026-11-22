@@ -17,6 +17,8 @@ std::optional<LoadedDtb> SyntheticDevicetreeTest::arm_gic2_no_msi_ = std::nullop
 std::optional<LoadedDtb> SyntheticDevicetreeTest::arm_gic3_stride_ = std::nullopt;
 std::optional<LoadedDtb> SyntheticDevicetreeTest::arm_gic3_four_stride_ = std::nullopt;
 std::optional<LoadedDtb> SyntheticDevicetreeTest::arm_gic3_subsumed_stride_ = std::nullopt;
+std::optional<LoadedDtb> SyntheticDevicetreeTest::arm_gic2_ranges_ = std::nullopt;
+std::optional<LoadedDtb> SyntheticDevicetreeTest::arm_gic3_ranges_ = std::nullopt;
 
 std::optional<LoadedDtb> ArmDevicetreeTest::crosvm_arm_ = std::nullopt;
 std::optional<LoadedDtb> ArmDevicetreeTest::qemu_arm_gic3_ = std::nullopt;

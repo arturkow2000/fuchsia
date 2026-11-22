@@ -50,6 +50,8 @@ if (is_host) {
     "synthetic/arm_qcom_rng_configured.dts",
     "synthetic/arm_gic3_four_stride.dts",
     "synthetic/arm_gic3_subsumed_stride.dts",
+    "synthetic/arm_gic2_ranges.dts",
+    "synthetic/arm_gic3_ranges.dts",
     "synthetic/arm_idle_states.dts",
     "synthetic/arm_idle_states_and_domain.dts",
     "synthetic/arm_idle_states_multiple.dts",
@@ -180,6 +182,14 @@ dtb("arm_gic3_four_stride") {
 
 dtb("arm_gic3_subsumed_stride") {
   sources = [ "synthetic/arm_gic3_subsumed_stride.dts" ]
+}
+
+dtb("arm_gic2_ranges") {
+  sources = [ "synthetic/arm_gic2_ranges.dts" ]
+}
+
+dtb("arm_gic3_ranges") {
+  sources = [ "synthetic/arm_gic3_ranges.dts" ]
 }
 
 dtb("arm_idle_states") {
@@ -397,7 +407,9 @@ if (is_fuchsia) {
   resource("data") {
     sources = [
       "$target_out_dir/arm_gic2_no_msi.dtb",
+      "$target_out_dir/arm_gic2_ranges.dtb",
       "$target_out_dir/arm_gic3_four_stride.dtb",
+      "$target_out_dir/arm_gic3_ranges.dtb",
       "$target_out_dir/arm_gic3_stride.dtb",
       "$target_out_dir/arm_gic3_subsumed_stride.dtb",
       "$target_out_dir/arm_idle_states.dtb",
@@ -472,7 +484,9 @@ if (is_fuchsia) {
     ]
     deps = [
       ":arm_gic2_no_msi",
+      ":arm_gic2_ranges",
       ":arm_gic3_four_stride",
+      ":arm_gic3_ranges",
       ":arm_gic3_stride",
       ":arm_gic3_subsumed_stride",
       ":arm_idle_states",
