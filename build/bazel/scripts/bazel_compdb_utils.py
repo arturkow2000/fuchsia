@@ -300,3 +300,30 @@ def compdb_for_labels(
 
 def dedupe(compdb: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list({c["file"]: c for c in compdb}.values())
+
+
+# The entries Bazel added to compile_commands.json, in the build directory. `gn
+# gen` rewrites compile_commands.json, after which they are merged back.
+BAZEL_COMPDB_FILE = "compile_commands.bazel.json"
+
+
+def load(path: Path) -> list[dict[str, Any]]:
+    """Loads a compilation database, empty if `path` is missing or empty."""
+    if not path.exists() or path.stat().st_size == 0:
+        return []
+    with open(path, "r") as f:
+        result: list[dict[str, Any]] = json.load(f)
+        return result
+
+
+def merge(
+    compdb: list[dict[str, Any]], new: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Returns `compdb` with the entries of the files in `new` replaced by `new`.
+
+    The other entries are kept, in order: GN has an entry per toolchain for many
+    files, and clangd uses the first one.
+    """
+    new = dedupe(new)
+    new_files = {c["file"] for c in new}
+    return [c for c in compdb if c["file"] not in new_files] + new

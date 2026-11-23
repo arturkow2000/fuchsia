@@ -25,6 +25,7 @@ if str(_FUCHSIA_DIR) not in sys.path:
 from build import build_tests_json
 from build.bazel.fuchsia_idk import generate_repository
 from build.bazel.scripts import (
+    bazel_compdb_utils,
     bazel_repository_utils,
     build_utils,
     compute_content_hash,
@@ -359,6 +360,22 @@ def main() -> int:
                     file=sys.stderr,
                 )
             return ret.returncode
+
+        # `gn gen` rewrote compile_commands.json: merge back the entries added
+        # by Bazel actions (see `bazel_auto_refresh_compdb`), which are not
+        # re-run unless their inputs change.
+        bazel_compdb = build_dir / bazel_compdb_utils.BAZEL_COMPDB_FILE
+        if bazel_compdb.exists():
+            compdb_file = build_dir / "compile_commands.json"
+            compdb_file.write_text(
+                json.dumps(
+                    bazel_compdb_utils.merge(
+                        bazel_compdb_utils.load(compdb_file),
+                        bazel_compdb_utils.load(bazel_compdb),
+                    ),
+                    indent=2,
+                )
+            )
 
         # Patch build.ninja to ensure Ninja calls this script instead of `gn gen`
         # if any of the BUILD file changes.

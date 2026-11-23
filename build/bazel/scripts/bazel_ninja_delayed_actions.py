@@ -481,31 +481,36 @@ def main() -> int:
                     "generate_compdb",
                     "Generate {}".format(compdb_file),
                 )
-                compile_commands: list[dict[str, T.Any]] = []
-                if compdb_file.exists() and compdb_file.stat().st_size > 0:
-                    with open(compdb_file, "r") as f:
-                        compile_commands = json.load(f)
-                compile_commands.extend(
-                    bazel_compdb_utils.compdb_for_labels(
-                        bazel_paths.ninja_build_dir,
-                        str(bazel_paths.launcher),
-                        action_result.configured_args,
-                        # Query the targets in `action_result.source_files`
-                        # rather than the requested `bazel_target` labels so
-                        # that all targets found by the source-collection
-                        # aspect, including member tests expanded from command
-                        # line `test_suite()`s, are included in the compilation
-                        # database (`bazel aquery` finds no actions under a
-                        # `test_suite()` label itself).
-                        list(action_result.source_files.keys()),
-                    )
+                new_compile_commands = bazel_compdb_utils.compdb_for_labels(
+                    bazel_paths.ninja_build_dir,
+                    str(bazel_paths.launcher),
+                    action_result.configured_args,
+                    # Query the targets in `action_result.source_files`
+                    # rather than the requested `bazel_target` labels so
+                    # that all targets found by the source-collection
+                    # aspect, including member tests expanded from command
+                    # line `test_suite()`s, are included in the compilation
+                    # database (`bazel aquery` finds no actions under a
+                    # `test_suite()` label itself).
+                    list(action_result.source_files.keys()),
                 )
-                write_file_if_changed(
+                # Also keep Bazel's entries on their own, for the regenerator
+                # to merge them back after `gn gen`.
+                for path in (
                     compdb_file,
-                    json.dumps(
-                        bazel_compdb_utils.dedupe(compile_commands), indent=2
-                    ),
-                )
+                    bazel_paths.ninja_build_dir
+                    / bazel_compdb_utils.BAZEL_COMPDB_FILE,
+                ):
+                    write_file_if_changed(
+                        path,
+                        json.dumps(
+                            bazel_compdb_utils.merge(
+                                bazel_compdb_utils.load(path),
+                                new_compile_commands,
+                            ),
+                            indent=2,
+                        ),
+                    )
 
             # If any of the targets that were built are flagged as requiring the updating of the
             # the rust_project.json file, then do so now.
