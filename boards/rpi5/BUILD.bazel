@@ -6,23 +6,39 @@ load("@fuchsia_build_info//:args.bzl", "build_info_version")
 load(
     "@rules_fuchsia//fuchsia:assembly.bzl",
     "fuchsia_board_configuration",
+    "fuchsia_board_input_bundle",
 )
 
 package(
     default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+)
+
+fuchsia_board_input_bundle(
+    name = "drivers",
+    bootfs_driver_packages = [
+        "//src/devices/board/drivers/rpi5",
+    ],
+    version = build_info_version,
 )
 
 # Raspberry Pi 5 (BCM2712 + RP1).
 #
-# No drivers yet. The kernel console is the debug UART (uart10, PL011), which
-# the Linux arm64 boot shim picks up from the firmware devicetree's
-# `stdout-path`. See ./netboot for how to boot this board.
+# The board driver (//src/devices/board/drivers/rpi5) publishes the SoC
+# devices with hardcoded resources. The kernel console is the debug UART
+# (uart10, PL011), which the Linux arm64 boot shim picks up from the
+# `stdout-path` of the devicetree the Raspberry Pi firmware passes to it. See
+# ./netboot for how to boot this board.
 fuchsia_board_configuration(
     name = "rpi5",
+    board_input_bundles = [":drivers"],
     board_name = "rpi5",
     hardware_info = {
         "name": "rpi5",
+        # Platform ID for binding the board driver, see
+        # //src/devices/bind/fuchsia.raspberrypi.platform.
+        "vendor_id": 0x1F,
+        "product_id": 0x05,
+        "revision": 1,
     },
     kernel = {
         # Keep a panic on the console instead of rebooting into another
@@ -31,5 +47,6 @@ fuchsia_board_configuration(
     },
     partitions_configuration = "//boards/partitions/rpi5",
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
     zbi_extra_items = ["@gn_targets//boards/rpi5:kernel_cmdline_zbi"],
 )

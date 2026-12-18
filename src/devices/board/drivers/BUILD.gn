@@ -10,6 +10,7 @@ group("tests") {
     deps += [
       "astro:tests",
       "nelson:tests",
+      "rpi5:tests",
       "sherlock:tests",
       "vim3-devicetree:tests",
       "vim3-dml:tests",

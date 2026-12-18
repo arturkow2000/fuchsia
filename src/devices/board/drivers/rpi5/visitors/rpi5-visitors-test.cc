@@ -1,0 +1,373 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// Walks the devicetrees that the Raspberry Pi firmware passes (testdata/README.md) with the board
+// driver's visitors, and checks what the board would publish.
+
+#include "src/devices/board/drivers/rpi5/visitors/rpi5-visitors.h"
+
+#include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.pinimpl/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.reset/cpp/fidl.h>
+#include <lib/driver/component/cpp/node_add_args.h>
+#include <lib/driver/devicetree/manager/manager-test-helper.h>
+#include <lib/driver/devicetree/manager/manager.h>
+#include <lib/driver/devicetree/manager/publisher-host.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <vector>
+
+#include <bind/fuchsia/cpp/bind.h>
+#include <gtest/gtest.h>
+
+#ifndef TEST_DATA_DIR
+#error TEST_DATA_DIR must be defined
+#endif
+
+namespace rpi5_dt {
+namespace {
+
+namespace fpbus = fuchsia_hardware_platform_bus;
+namespace fmetadata = fuchsia_driver_metadata;
+namespace fpinimpl = fuchsia_hardware_pinimpl;
+namespace freset = fuchsia_hardware_reset;
+
+constexpr char kDictionaryMetadataId[] = "fuchsia.driver.metadata.Dictionary";
+
+// The `phys.hi` cells of the PCI windows: 32-bit memory, 64-bit memory, and prefetchable 64-bit
+// memory.
+constexpr int64_t kPciMem32 = 0x0200'0000;
+constexpr int64_t kPciMem64 = 0x0300'0000;
+constexpr int64_t kPciMem64Prefetchable = 0x4300'0000;
+
+struct Board {
+  const char* dtb;
+  // The `compatible` of the main pin controller, which tells the stepping.
+  const char* pinctrl;
+  std::vector<int64_t> aon_bank_widths;
+};
+
+std::ostream& operator<<(std::ostream& os, const Board& board) { return os << board.dtb; }
+
+class Rpi5VisitorsTest : public fdf_devicetree::testing::ManagerTestHelper,
+                         public ::testing::TestWithParam<Board> {
+ public:
+  Rpi5VisitorsTest() : ManagerTestHelper(fdf_devicetree::testing::CreateTestPublisher()) {}
+
+  void SetUp() override {
+    std::string path = std::string(TEST_DATA_DIR) + "/" + GetParam().dtb + ".dtb";
+    fdf_devicetree::Manager manager(fdf_devicetree::testing::LoadTestBlob(path.c_str()));
+    Rpi5Visitors visitors;
+    ASSERT_TRUE(manager.Walk(visitors).is_ok());
+    ASSERT_TRUE(DoPublish(manager).is_ok());
+  }
+
+  fdf_devicetree::PublisherHost& publisher() {
+    return *static_cast<fdf_devicetree::PublisherHost*>(ManagerTestHelper::publisher());
+  }
+
+  // Returns the platform bus node named `name`, or null.
+  const fpbus::Node* PbusNode(std::string_view name) {
+    const std::vector<fpbus::Node>& nodes = publisher().GetPbusNodes();
+    auto it = std::ranges::find_if(nodes, [name](const fpbus::Node& node) {
+      return node.name().has_value() && *node.name() == name;
+    });
+    return it == nodes.end() ? nullptr : &*it;
+  }
+
+  // Returns the composite node spec named `name`, or null.
+  const fuchsia_driver_framework::CompositeNodeSpec* CompositeSpec(std::string_view name) {
+    const std::vector<fuchsia_driver_framework::CompositeNodeSpec>& specs =
+        publisher().GetCompositeNodeSpecs();
+    auto it = std::ranges::find_if(specs, [name](const auto& spec) {
+      return spec.name().has_value() && *spec.name() == name;
+    });
+    return it == specs.end() ? nullptr : &*it;
+  }
+
+  // Returns whether anything named `name` is published.
+  bool IsPublished(std::string_view name) {
+    const std::vector<fdf_devicetree::BoardChildNode>& children = publisher().GetBoardChildNodes();
+    return PbusNode(name) != nullptr || CompositeSpec(name) != nullptr ||
+           std::ranges::any_of(children, [name](const auto& child) { return child.name == name; });
+  }
+};
+
+// Returns the metadata `id` of `node`, decoded as `FidlType`.
+template <typename FidlType>
+std::optional<FidlType> GetMetadata(const fpbus::Node& node, std::string_view id) {
+  if (!node.metadata().has_value()) {
+    return std::nullopt;
+  }
+  for (const fpbus::Metadata& metadata : *node.metadata()) {
+    if (metadata.id() == id && metadata.data().has_value()) {
+      fit::result decoded = fidl::Unpersist<FidlType>(*metadata.data());
+      if (decoded.is_error()) {
+        ADD_FAILURE() << "Failed to decode " << id << ": " << decoded.error_value();
+        return std::nullopt;
+      }
+      return std::move(decoded.value());
+    }
+  }
+  return std::nullopt;
+}
+
+// Returns the dictionary entry `key`, or null.
+const fmetadata::DictionaryValue* Lookup(const fmetadata::Dictionary& dictionary,
+                                         std::string_view key) {
+  if (!dictionary.entries().has_value()) {
+    return nullptr;
+  }
+  for (const fmetadata::DictionaryEntry& entry : *dictionary.entries()) {
+    if (entry.key() == key) {
+      return &entry.value();
+    }
+  }
+  return nullptr;
+}
+
+const fpinimpl::Pin* FindPin(const fpinimpl::Metadata& metadata, std::string_view name) {
+  if (!metadata.pins().has_value()) {
+    return nullptr;
+  }
+  auto it = std::ranges::find_if(*metadata.pins(), [name](const fpinimpl::Pin& pin) {
+    return pin.name().has_value() && *pin.name() == name;
+  });
+  return it == metadata.pins()->end() ? nullptr : &*it;
+}
+
+std::vector<uint64_t> MmioBases(const fpbus::Node& node) {
+  std::vector<uint64_t> bases;
+  for (const fpbus::Mmio& mmio : node.mmio().value_or(std::vector<fpbus::Mmio>{})) {
+    bases.push_back(mmio.base().value_or(0));
+  }
+  return bases;
+}
+
+TEST_P(Rpi5VisitorsTest, Gpio) {
+  const fpbus::Node* gpio = PbusNode("gpio-7d508500");
+  ASSERT_NE(gpio, nullptr);
+  // The GPIO registers, then those of its pin controller.
+  EXPECT_EQ(MmioBases(*gpio), (std::vector<uint64_t>{0x10'7d50'8500, 0x10'7d50'4100}));
+
+  std::optional dictionary = GetMetadata<fmetadata::Dictionary>(*gpio, kDictionaryMetadataId);
+  ASSERT_TRUE(dictionary.has_value());
+  const fmetadata::DictionaryValue* pinctrl = Lookup(*dictionary, "pinctrl-compatible");
+  ASSERT_NE(pinctrl, nullptr);
+  EXPECT_EQ(pinctrl->str().value(), GetParam().pinctrl);
+  const fmetadata::DictionaryValue* widths = Lookup(*dictionary, "gpio-bank-widths");
+  ASSERT_NE(widths, nullptr);
+  EXPECT_EQ(widths->int64_vec().value(), (std::vector<int64_t>{32, 4}));
+
+  std::optional pins =
+      GetMetadata<fpinimpl::Metadata>(*gpio, fpinimpl::Metadata::kSerializableName);
+  ASSERT_TRUE(pins.has_value());
+  EXPECT_EQ(pins->controller_id(), gpio->instance_id());
+}
+
+TEST_P(Rpi5VisitorsTest, GpioAon) {
+  const fpbus::Node* gpio = PbusNode("gpio-7d517c00");
+  ASSERT_NE(gpio, nullptr);
+  EXPECT_EQ(MmioBases(*gpio), (std::vector<uint64_t>{0x10'7d51'7c00, 0x10'7d51'0700}));
+
+  std::optional dictionary = GetMetadata<fmetadata::Dictionary>(*gpio, kDictionaryMetadataId);
+  ASSERT_TRUE(dictionary.has_value());
+  const fmetadata::DictionaryValue* pinctrl = Lookup(*dictionary, "pinctrl-compatible");
+  ASSERT_NE(pinctrl, nullptr);
+  EXPECT_EQ(pinctrl->str().value(),
+            std::string(GetParam().pinctrl)
+                .replace(std::string_view(GetParam().pinctrl).find("-pinctrl"),
+                         std::string_view("-pinctrl").size(), "-aon-pinctrl"));
+  const fmetadata::DictionaryValue* widths = Lookup(*dictionary, "gpio-bank-widths");
+  ASSERT_NE(widths, nullptr);
+  EXPECT_EQ(widths->int64_vec().value(), GetParam().aon_bank_widths);
+
+  std::optional pins =
+      GetMetadata<fpinimpl::Metadata>(*gpio, fpinimpl::Metadata::kSerializableName);
+  ASSERT_TRUE(pins.has_value());
+  EXPECT_EQ(pins->controller_id(), gpio->instance_id());
+  // Pins are numbered as 32 * bank + bit.
+  const fpinimpl::Pin* rp1_run = FindPin(*pins, "RP1_RUN");
+  ASSERT_NE(rp1_run, nullptr);
+  EXPECT_EQ(rp1_run->pin(), 2u);
+  const fpinimpl::Pin* hdmi0_scl = FindPin(*pins, "HDMI0_SCL");
+  ASSERT_NE(hdmi0_scl, nullptr);
+  EXPECT_EQ(hdmi0_scl->pin(), 32u);
+
+  // The `rp1_run_hog` drives RP1_RUN high, which takes RP1 out of reset.
+  ASSERT_TRUE(pins->init_steps().has_value());
+  const auto& steps = *pins->init_steps();
+  bool found = std::ranges::any_of(steps, [](const fpinimpl::InitStep& step) {
+    return step.call().has_value() && step.call()->pin() == 2 &&
+           step.call()->call().buffer_mode().has_value() &&
+           step.call()->call().buffer_mode().value() ==
+               fuchsia_hardware_gpio::BufferMode::kOutputHigh;
+  });
+  EXPECT_TRUE(found);
+}
+
+TEST_P(Rpi5VisitorsTest, Resets) {
+  const fpbus::Node* rescal = PbusNode("reset-controller-119500");
+  ASSERT_NE(rescal, nullptr);
+  EXPECT_EQ(MmioBases(*rescal), (std::vector<uint64_t>{0x10'0011'9500}));
+  std::optional rescal_metadata =
+      GetMetadata<freset::Metadata>(*rescal, freset::Metadata::kSerializableName);
+  ASSERT_TRUE(rescal_metadata.has_value());
+  ASSERT_TRUE(rescal_metadata->resets().has_value());
+  EXPECT_EQ(rescal_metadata->resets()->size(), 1u);
+
+  const fpbus::Node* reset = PbusNode("reset-controller-1504318");
+  ASSERT_NE(reset, nullptr);
+  EXPECT_EQ(MmioBases(*reset), (std::vector<uint64_t>{0x10'0150'4318}));
+  std::optional reset_metadata =
+      GetMetadata<freset::Metadata>(*reset, freset::Metadata::kSerializableName);
+  ASSERT_TRUE(reset_metadata.has_value());
+  ASSERT_TRUE(reset_metadata->resets().has_value());
+  // The PCIe2 bridge reset.
+  EXPECT_TRUE(std::ranges::any_of(*reset_metadata->resets(), [](const auto& descriptor) {
+    return descriptor.reset_id() == 0x2cu;
+  }));
+}
+
+TEST_P(Rpi5VisitorsTest, Pcie2) {
+  const fpbus::Node* pcie = PbusNode("pcie-1000120000");
+  ASSERT_NE(pcie, nullptr);
+  EXPECT_EQ(MmioBases(*pcie), (std::vector<uint64_t>{0x10'0012'0000}));
+  ASSERT_TRUE(pcie->bti().has_value());
+  EXPECT_EQ(pcie->bti()->size(), 1u);
+  // GIC SPIs 233 and 234, level-high, named after `interrupt-names`.
+  ASSERT_TRUE(pcie->irq().has_value());
+  ASSERT_EQ(pcie->irq()->size(), 2u);
+  for (auto [index, intid, name] :
+       {std::tuple(0u, 32u + 233, "pcie"), std::tuple(1u, 32u + 234, "msi")}) {
+    const fpbus::Irq& irq = (*pcie->irq())[index];
+    EXPECT_EQ(irq.irq()->irq().value(), intid) << name;
+    EXPECT_EQ(irq.mode(), fpbus::ZirconInterruptMode::kLevelHigh) << name;
+    EXPECT_EQ(irq.name(), name);
+  }
+
+  std::optional dictionary = GetMetadata<fmetadata::Dictionary>(*pcie, kDictionaryMetadataId);
+  ASSERT_TRUE(dictionary.has_value());
+  const fmetadata::DictionaryValue* ranges = Lookup(*dictionary, "ranges");
+  ASSERT_NE(ranges, nullptr);
+  EXPECT_EQ(ranges->int64_vec().value(), (std::vector<int64_t>{
+                                             kPciMem32,
+                                             0x0,
+                                             0x1f'0000'0000,
+                                             0xffff'fffc,
+                                             kPciMem64Prefetchable,
+                                             0x4'0000'0000,
+                                             0x1c'0000'0000,
+                                             0x3'0000'0000,
+                                         }));
+  const fmetadata::DictionaryValue* dma_ranges = Lookup(*dictionary, "dma-ranges");
+  ASSERT_NE(dma_ranges, nullptr);
+  EXPECT_EQ(dma_ranges->int64_vec().value(), (std::vector<int64_t>{
+                                                 kPciMem32,
+                                                 0x0,
+                                                 0x1f'0000'0000,
+                                                 0x40'0000,
+                                                 kPciMem64Prefetchable,
+                                                 0x10'0000'0000,
+                                                 0x0,
+                                                 0x10'0000'0000,
+                                                 kPciMem64,
+                                                 0xff'ffff'f000,
+                                                 0x10'0013'0000,
+                                                 0x1000,
+                                             }));
+  const fmetadata::DictionaryValue* max_link_speed = Lookup(*dictionary, "max-link-speed");
+  ASSERT_NE(max_link_speed, nullptr);
+  EXPECT_EQ(max_link_speed->int64().value(), 2);
+
+  // The platform device, then the resets in the order of `reset-names`.
+  const fuchsia_driver_framework::CompositeNodeSpec* spec = CompositeSpec("pcie-1000120000");
+  ASSERT_NE(spec, nullptr);
+  ASSERT_TRUE(spec->parents2().has_value());
+  ASSERT_EQ(spec->parents2()->size(), 3u);
+  for (auto [index, name] : {std::pair(1u, "rescal"), std::pair(2u, "bridge")}) {
+    EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
+        {fdf::MakeProperty2(bind_fuchsia::NAME, name)}, (*spec->parents2())[index].properties(),
+        /*allow_additional_properties=*/true))
+        << name;
+  }
+}
+
+TEST_P(Rpi5VisitorsTest, SkippedNodes) {
+  // Disabled in the base devicetree.
+  EXPECT_FALSE(IsPublished("pcie-1000100000"));
+  EXPECT_FALSE(IsPublished("pcie-1000110000"));
+  // Behind PCIe2: RP1 and its peripherals are reached through the PCI bus.
+  EXPECT_FALSE(IsPublished("rp1"));
+  for (const fpbus::Node& node : publisher().GetPbusNodes()) {
+    for (uint64_t base : MmioBases(node)) {
+      // The peripherals of RP1 are behind the PCIe2 outbound windows.
+      EXPECT_FALSE(base >= 0x1c'0000'0000 && base < 0x20'0000'0000) << *node.name();
+    }
+  }
+  EXPECT_FALSE(IsPublished("__symbols__"));
+  EXPECT_FALSE(IsPublished("__overrides__"));
+}
+
+// The platform bus rejects a node whose resources aren't complete (platform-bus.cc), and the
+// MSI controllers have a reg entry that isn't a CPU address.
+TEST_P(Rpi5VisitorsTest, ValidResources) {
+  for (const fpbus::Node& node : publisher().GetPbusNodes()) {
+    for (const fpbus::Mmio& mmio : node.mmio().value_or(std::vector<fpbus::Mmio>{})) {
+      EXPECT_TRUE(mmio.base().has_value() && mmio.length().has_value()) << *node.name();
+    }
+    for (const fpbus::Irq& irq : node.irq().value_or(std::vector<fpbus::Irq>{})) {
+      EXPECT_TRUE(irq.irq().has_value() && irq.mode().has_value()) << *node.name();
+    }
+  }
+  // Only the registers of the MSI controller, not its doorbell.
+  const fpbus::Node* mip = PbusNode("msi-controller-1000130000");
+  ASSERT_NE(mip, nullptr);
+  EXPECT_EQ(MmioBases(*mip), (std::vector<uint64_t>{0x10'0013'0000}));
+}
+
+// The driver framework rejects a second child or composite node spec with the same name.
+TEST_P(Rpi5VisitorsTest, UniqueNames) {
+  std::set<std::string> children;
+  for (const fdf_devicetree::BoardChildNode& child : publisher().GetBoardChildNodes()) {
+    EXPECT_TRUE(children.insert(child.name).second) << child.name;
+  }
+  std::set<std::string> specs;
+  for (const auto& spec : publisher().GetCompositeNodeSpecs()) {
+    EXPECT_TRUE(specs.insert(spec.name().value_or("")).second) << spec.name().value_or("");
+  }
+  std::set<std::string> pbus_nodes;
+  for (const fpbus::Node& node : publisher().GetPbusNodes()) {
+    EXPECT_TRUE(pbus_nodes.insert(node.name().value_or("")).second) << node.name().value_or("");
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Rpi5VisitorsTest, Rpi5VisitorsTest,
+                         ::testing::Values(Board{.dtb = "bcm2712-rpi-5-b",
+                                                 .pinctrl = "brcm,bcm2712c0-pinctrl",
+                                                 .aon_bank_widths = {17, 6}},
+                                           Board{.dtb = "bcm2712d0-rpi-5-b",
+                                                 .pinctrl = "brcm,bcm2712d0-pinctrl",
+                                                 .aon_bank_widths = {15, 6}},
+                                           Board{.dtb = "bcm2712-rpi-500",
+                                                 .pinctrl = "brcm,bcm2712d0-pinctrl",
+                                                 .aon_bank_widths = {15, 6}},
+                                           Board{.dtb = "bcm2712-rpi-cm5-cm5io",
+                                                 .pinctrl = "brcm,bcm2712c0-pinctrl",
+                                                 .aon_bank_widths = {17, 6}}),
+                         [](const ::testing::TestParamInfo<Board>& info) {
+                           std::string name = info.param.dtb;
+                           std::ranges::replace(name, '-', '_');
+                           return name;
+                         });
+
+}  // namespace
+}  // namespace rpi5_dt

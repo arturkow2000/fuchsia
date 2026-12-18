@@ -9,7 +9,6 @@ load(
 
 package(
     default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
 )
 
 # No flashable partitions yet: during bring-up the ZBI is netbooted.
@@ -17,4 +16,5 @@ fuchsia_partitions_configuration(
     name = "rpi5",
     hardware_revision = "rpi5",
     partitions = [],
+    visibility = ["//boards/rpi5:__pkg__"],
 )

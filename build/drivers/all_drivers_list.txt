@@ -110,6 +110,7 @@
 //src/devices/board/drivers/integration-test:integration-test-driver
 //src/devices/board/drivers/nelson/post-init:post-init-driver
 //src/devices/board/drivers/nelson:nelson-module-driver
+//src/devices/board/drivers/rpi5:bazel_package.bazel_build
 //src/devices/board/drivers/sherlock/post-init:post-init-driver
 //src/devices/board/drivers/sherlock:sherlock-driver
 //src/devices/board/drivers/sherlock:sherlock-factory-driver

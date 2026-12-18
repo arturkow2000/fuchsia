@@ -11,6 +11,7 @@ group("drivers") {
     "drivers/integration-test",
     "drivers/nelson",
     "drivers/nelson/post-init",
+    "drivers/rpi5:bazel_package",
     "drivers/sherlock",
     "drivers/sherlock:sherlock-factory",
     "drivers/sherlock/post-init",
