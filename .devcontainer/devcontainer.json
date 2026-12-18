@@ -23,7 +23,26 @@
 				"akiramiyakoda.cppincludeguard",
 				"mrmlnc.vscode-json5",
 				"ryanluker.vscode-coverage-gutters",
-			]
+			],
+			"settings": {
+				"rust-analyzer.server.path": "${containerWorkspaceFolder}/prebuilt/third_party/rust-analyzer/rust-analyzer",
+				"rust-analyzer.server.extraEnv": {
+					// This is game-changer. With standard config rust-analyzer loads gigabytes of data.
+					// Any operation (file save, completion, suggestions) take several seconds on 48 GiB machine.
+					"FX_RA_EXPERIMENTS_ENABLED": "1"
+				},
+				"clangd.path": "${containerWorkspaceFolder}/prebuilt/third_party/clang/linux-x64/bin/clangd",
+				"bazel.executable": "${containerWorkspaceFolder}/prebuilt/third_party/bazel/linux-x64/bazel",
+				"bazel.buildifier.enable": true,
+				"bazel.buildifier.executable": "${containerWorkspaceFolder}/prebuilt/third_party/buildifier/linux-x64/buildifier",
+				"bazel.codeLens.enable": true,
+				"bazel.languageSupport.enable": true,
+				"bazel.lsp.command": "starpls",
+				"bazel.lsp.args": [
+					"server"
+				],
+				"fuchsia.connectionTimeout": 5000
+			}
 		}
 	},
 	"runArgs": [
@@ -54,15 +73,17 @@
 		"--mount=type=volume,source=fuchsia-rpi5-cache,destination=/home/vscode/.cache",
 		// For netbooting rpi5, requires tftp server on the host
 		"--mount=type=bind,source=/var/lib/tftpboot/rpi5,destination=/tftpboot",
-		"--mount=type=bind,source=/run/media/maia/Samsung/fuchsia/fuchsia,destination=/workspaces/fuchsia-src",
+		"--mount=type=bind,source=/media/Samsung/fuchsia/fuchsia,destination=/workspaces/fuchsia-src",
 		// ccache storage for GN/Ninja C++ compiles (host dir must exist and be
 		// writable by the container user).
-		"--mount=type=bind,source=/mnt/Toshiba/ccache-fuchsia,destination=/ccache",
-		"--mount=type=bind,source=/run/media/maia/Samsung/fuchsia/fuchsia-rpi5,destination=/workspaces/fuchsia-rpi5"
+		"--mount=type=bind,source=/media/Toshiba/ccache-fuchsia,destination=/ccache",
+		"--mount=type=bind,source=/media/Samsung/fuchsia/fuchsia-rpi5,destination=/workspaces/fuchsia-rpi5"
 	],
 	// Fresh named volumes are root-owned.
 	"postCreateCommand": {
 		"ownership": "sudo chown vscode:vscode /home/vscode/.claude /home/vscode/.cache",
+		// fx doesn't passthru CCACHE_DIR/CCACHE_MAXSIZE
+		"ccache_conf": "mkdir -p ~/.config/ccache && printf 'cache_dir = /ccache\\nmax_size = 50G\\n' > ~/.config/ccache/ccache.conf",
 		"telemetry_fx": "fx metrics disable",
 		"telemetry_ffx": "ffx config analytics disable"
 	},
@@ -70,9 +91,10 @@
 	"containerEnv": {
 		"CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
 		// `fx set` auto-enables use_ccache when this points to an existing dir.
-		"CCACHE_DIR": "/ccache",
-		// Default 5G is far too small for a Fuchsia build.
-		"CCACHE_MAXSIZE": "50G"
+		// Share one persistent Ninja server (build graph kept loaded) between
+		// `fx build` and rust-analyzer's `fx clippy` checks, which enables it by
+		// default. Builds are serialized by main_build.py's build lock.
+		"NINJA_PERSISTENT_MODE": "1"
 	},
 	"remoteEnv": {
 		"CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}",
@@ -80,7 +102,9 @@
 		// entry but not /nix/store as a whole. Prebuilt glibc tools run through
 		// nix-ld, whose loader symlinks resolve into /nix/store, so make sure it
 		// gets mounted.
-		"PATH": "${containerEnv:PATH}:${containerWorkspaceFolder}/.jiri_root/bin:/nix/store"
+		"PATH": "${containerEnv:PATH}:${containerWorkspaceFolder}/.jiri_root/bin:/nix/store",
+		// For the shells to load scripts/fx-env.* (see flake.nix).
+		"FUCHSIA_DIR": "${containerWorkspaceFolder}"
 	},
 	// Workaround for https://github.com/arturkow2000/nix-devcontainer/issues/1
 	"updateRemoteUserUID": false,

@@ -33,42 +33,15 @@
 
           env = { };
           packages = with pkgs; [
-            # Build system. Toolchains (Fuchsia clang, SDK, cipd) are fetched by
-            # Bazel as prebuilt glibc binaries and run through nix-ld.
-            #bazel-buildtools # buildifier, buildozer
-            #starpls # Starlark LSP, used by the VS Code Bazel plugin.
-            # Host C/C++ toolchain for rules_cc autoconfiguration.
-            #stdenv.cc
-            #python3
+            starpls # Starlark LSP, used by the VS Code Bazel plugin.
             git
             # GN/Ninja C++ compiles are prefixed with a bare `ccache` (resolved
             # via PATH) when the `use_ccache` GN arg is set. `fx set` enables it
             # automatically when $CCACHE_DIR is an existing directory.
             ccache
-            # ffx talks to targets (incl. ffx emu) over ssh.
-            #openssh
-            #curl
-            #wget
-            #unzip
-            #zip
-            #which
-            #file
-            #jq
-
-            # Raspberry Pi 5 bring-up.
-            #dtc
-            #ubootTools
-            #rpiboot
-            #picocom
-            #usbutils
-            #dosfstools
-            #mtools
-            #e2fsprogs
-            #parted
-            #xz
-            #zstd
 
             # General dev tools.
+            openssh
             ripgrep
             fd
             claude-code
@@ -120,10 +93,37 @@
                     pkgs.starpls
                   ];
 
+                  # Load fx-env (fx on PATH, helpers, completions) in interactive
+                  # shells. The checkout's location is only known at runtime:
+                  # devcontainer.json passes it as $FUCHSIA_DIR.
+                  programs.bash.interactiveShellInit = ''
+                    if [[ -f "''${FUCHSIA_DIR:-}/scripts/fx-env.sh" ]]; then
+                      source "$FUCHSIA_DIR/scripts/fx-env.sh"
+                    fi
+                  '';
+                  # fx-env.sh only sets up completions for bash.
+                  programs.zsh.interactiveShellInit = ''
+                    if [[ -f "''${FUCHSIA_DIR:-}/scripts/fx-env.sh" ]]; then
+                      source "$FUCHSIA_DIR/scripts/fx-env.sh"
+                      fpath+=("$FUCHSIA_DIR/scripts/zsh-completion")
+                      autoload -Uz _fx _jiri && compdef _fx fx && compdef _jiri jiri
+                    fi
+                  '';
+                  programs.fish.interactiveShellInit = ''
+                    if test -f "$FUCHSIA_DIR/scripts/fx-env.fish"
+                      source "$FUCHSIA_DIR/scripts/fx-env.fish"
+                    end
+                  '';
+
                   # GPUs are passed through with CDI (see devcontainer.json),
                   # drivers come from the host (NVIDIA) or Mesa (AMD).
                   hardware.graphics.nvidia.enable = true;
                   hardware.graphics.mesa.enable = true;
+
+                  # Workaround for nsjail.
+                  system.extraSystemBuilderCmds = lib.optionalString pkgs.stdenv.hostPlatform.is64bit ''
+                    ln -s /usr/lib64 $out/lib
+                  '';
                 }
               ];
             }))
