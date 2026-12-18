@@ -195,10 +195,8 @@ template("rustc_artifact") {
     }
   }
 
-  # These do not have aux targets (yet).
-  _should_define_rust_aux = invoker.crate_type != "cdylib" &&
-                            (invoker.crate_type != "proc-macro" ||
-                             current_toolchain == toolchain_variant.base)
+  _should_define_rust_aux = invoker.crate_type != "proc-macro" ||
+                            current_toolchain == toolchain_variant.base
 
   if (_should_define_rust_aux) {
     # See //build/rust/rust_auxiliary.gni for more info about .aux targets. We

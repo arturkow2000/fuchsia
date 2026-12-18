@@ -1650,7 +1650,7 @@ impl CommandQueue {
 
         let transfer = self.transfer_manager.prepare_transfer(
             tdl_slot,
-            vmo.clone(),
+            vmo,
             vmo_offset,
             block_offset,
             block_count,

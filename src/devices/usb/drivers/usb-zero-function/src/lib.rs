@@ -1547,10 +1547,9 @@ fn spawn_loopback_pair(
     let (mut tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE_DEPTH);
     let (mut ack_tx, mut ack_rx) = mpsc::channel::<Vec<u8>>(QUEUE_DEPTH);
 
-    let ep_out_clone = ep_out.clone();
     let count_out = mapped_out.len();
     let sg_config_read = sg_config.clone();
-    let mut event_stream = ep_out_clone.take_event_stream();
+    let mut event_stream = ep_out.take_event_stream();
 
     // Queue initial ring of OUT requests synchronously so in_flight_out is
     // tracked immediately.
@@ -1563,7 +1562,7 @@ fn spawn_loopback_pair(
             initial_reqs.push(make_out_req(vmo_id, &initial_sg, buffer_size, pipe_type));
         }
         initial_sg.in_flight_out =
-            if queue_requests_batch(&ep_out_clone, initial_reqs).is_ok() { count_out } else { 0 };
+            if queue_requests_batch(&ep_out, initial_reqs).is_ok() { count_out } else { 0 };
         debug!("read_task queued initial {} OUT requests of size {}", count_out, buffer_size);
     }
 
@@ -1673,7 +1672,7 @@ fn spawn_loopback_pair(
                             re_reqs.push(make_out_req(id, &sg, buffer_size, pipe_type));
                         }
                         let requeued = re_reqs.len();
-                        if requeued > 0 && queue_requests_batch(&ep_out_clone, re_reqs).is_ok() {
+                        if requeued > 0 && queue_requests_batch(&ep_out, re_reqs).is_ok() {
                             sg.in_flight_out += requeued;
                             if sg.requeue_on_cancel {
                                 let _ = requeue_tx.unbounded_send(requeued);
@@ -1685,11 +1684,10 @@ fn spawn_loopback_pair(
         }
     });
 
-    let ep_in_clone = ep_in.clone();
     let count_in = mapped_in.len();
     let sg_config_write = sg_config;
     let write_task = fasync::Task::local(async move {
-        let mut event_stream = ep_in_clone.take_event_stream();
+        let mut event_stream = ep_in.take_event_stream();
         let mut free_slots: VecDeque<usize> = (0..count_in).collect();
         let mut zlp_slots: VecDeque<usize> = VecDeque::new();
 
@@ -1751,7 +1749,7 @@ fn spawn_loopback_pair(
                     data.clear();
                     let _ = ack_tx.try_send(data);
 
-                    match queue_requests_batch(&ep_in_clone, vec![req]) {
+                    match queue_requests_batch(&ep_in, vec![req]) {
                         Ok(()) => {}
                         Err(e) => {
                             error!("Failed to queue request on ep_in: {:?}", e);
