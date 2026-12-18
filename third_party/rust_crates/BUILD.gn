@@ -535,6 +535,14 @@ if (current_os == "fuchsia") {
   }
 }
 
+group("deranged") {
+  public_deps = [ ":deranged-v0_5_9" ]
+}
+
+group("deranged-0.5.9") {
+  public_deps = [ ":deranged-v0_5_9" ]
+}
+
 group("derivative") {
   public_deps = [ ":derivative-v2_2_0($host_toolchain)" ]
 }

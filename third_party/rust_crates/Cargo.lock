@@ -1828,6 +1828,7 @@ dependencies = [
  "data-encoding",
  "der 0.7.10",
  "der 0.8.3",
+ "deranged",
  "derivative",
  "derive_builder",
  "difference",

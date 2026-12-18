@@ -772,6 +772,18 @@ alias(
 )
 
 alias(
+    name = "deranged-0.5.9",
+    actual = "//third_party/rust_crates/vendor/deranged-0.5.9:deranged",
+    tags = ["manual"],
+)
+
+alias(
+    name = "deranged",
+    actual = "//third_party/rust_crates/vendor/deranged-0.5.9:deranged",
+    tags = ["manual"],
+)
+
+alias(
     name = "derivative-2.2.0",
     actual = "//third_party/rust_crates/vendor/derivative-2.2.0:derivative",
     tags = ["manual"],

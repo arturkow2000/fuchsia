@@ -370,6 +370,7 @@ _NORMAL_DEPENDENCIES = {
             "csv": Label("//third_party/rust_crates/vendor/csv-1.4.0:csv"),
             "darling": Label("//third_party/rust_crates/vendor/darling-0.24.1:darling"),
             "data-encoding": Label("//third_party/rust_crates/vendor/data-encoding-2.11.1:data_encoding"),
+            "deranged": Label("//third_party/rust_crates/vendor/deranged-0.5.9:deranged"),
             "derive_builder": Label("//third_party/rust_crates/vendor/derive_builder-0.20.2:derive_builder"),
             "difference": Label("//third_party/rust_crates/vendor/difference-2.0.0:difference"),
             "digest": Label("//third_party/rust_crates/vendor/digest-0.11.3:digest"),

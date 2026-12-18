@@ -97,6 +97,7 @@ crossbeam-utils = "0.8.23"
 csv = "1.4.0"
 darling = "0.24.1"
 data-encoding = "2.11.1"
+deranged = "0.5.9"
 derivative = { version = "2.2.0", features = ["use_core"] }
 derive_builder = "0.20.2"
 difference = "2.0.0"
