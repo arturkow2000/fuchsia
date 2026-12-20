@@ -1,0 +1,67 @@
+# Copyright 2018 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("ffmpeg_args.gni")
+
+group("ffmpeg") {
+  visibility = [
+    "//src/media/codec/codecs/sw/ffmpeg:codec_runner_sw_ffmpeg",
+    "//src/media/lib",
+  ]
+
+  if (use_prebuilt_ffmpeg) {
+    public_deps = [ ":prebuilt_ffmpeg($shlib_toolchain)" ]
+  } else {
+    deps = [ "//third_party/ffmpeg" ]
+    public_configs = [ "//third_party/ffmpeg:ffmpeg_dependent_config" ]
+  }
+}
+
+if (use_prebuilt_ffmpeg) {
+  group("prebuilt_ffmpeg") {
+    deps = [ ":prebuilt_ffmpeg_shared_library" ]
+
+    public_configs = [ ":prebuilt_ffmpeg_config" ]
+  }
+
+  prebuilt_dir = "//prebuilt/third_party/ffmpeg"
+  prebuilt_lib_dir = "$prebuilt_dir/$ffmpeg_profile/$current_cpu/lib"
+  prebuilt_include_dir = "$prebuilt_dir/pkg/ffmpeg/include"
+
+  # This file is produced by the ffmpeg prebuilt recipe, defining the list of
+  # all the variants for which prebuilt ffmpeg binaries are available.  Each
+  # of these corresponds to a subdirectory of $prebuilt_dir containing a
+  # libffmpeg.so file.
+  forward_variables_from(
+      read_file("$prebuilt_dir/prebuilt_variants.json", "json"),
+      [ "prebuilt_variants" ])
+
+  # If there is a variant prebuilt, use it from the variant-named subdirectory.
+  # Otherwise use the vanilla build in the main directory.
+  if (prebuilt_variants + [ toolchain_variant.name ] -
+      [ toolchain_variant.name ] != prebuilt_variants) {
+    ffmpeg_lib_dir = "$prebuilt_lib_dir/${toolchain_variant.name}/"
+  } else {
+    ffmpeg_lib_dir = prebuilt_lib_dir
+  }
+
+  ffmpeg_so = "$ffmpeg_lib_dir/libffmpeg.so"
+
+  config("prebuilt_ffmpeg_config") {
+    visibility = [ ":prebuilt_ffmpeg" ]
+
+    include_dirs = [
+      prebuilt_include_dir,
+      "$prebuilt_include_dir/fuchsia/config/$ffmpeg_profile/$current_cpu",
+    ]
+
+    libs = [ ffmpeg_so ]
+  }
+
+  resource("prebuilt_ffmpeg_shared_library") {
+    sources = [ ffmpeg_so ]
+    outputs = [ "lib/${toolchain_variant.libprefix}{{source_file_part}}" ]
+  }
+}

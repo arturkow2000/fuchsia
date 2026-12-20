@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/async_resolver.rs",
+        "src/config.rs",
+        "src/lib.rs",
+        "src/metrics_recorder.rs",
+        "src/tcp.rs",
+        "src/test_util.rs",
+        "src/udp.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "dns",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    deps = [
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/network/fidl_fuchsia_net_ext",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:hickory-net",
+        "//third_party/rust_crates/vendor:hickory-resolver",
+        "//third_party/rust_crates/vendor:metrics",
+        "//third_party/rust_crates/vendor:trust-dns-proto",
+        "//third_party/rust_crates/vendor:trust-dns-resolver",
+    ],
+)
+
+rustc_test(
+    name = "lib_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":lib",
+    crate_name = "dns_lib_test",
+    deps = [
+        "//sdk/fidl/fuchsia.net.interfaces.admin:fuchsia.net.interfaces.admin_rust",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
+        "//sdk/fidl/fuchsia.net.root:fuchsia.net.root_rust",
+        "//src/connectivity/lib/net-declare",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:hickory-proto",
+    ],
+)

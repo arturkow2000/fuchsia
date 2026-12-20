@@ -1,0 +1,533 @@
+# Copyright 2020 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/config/zircon/standard.gni")
+import("//build/testing/boot_tests/boot_test.gni")
+import("//build/testing/boot_tests/kernel_zbi_test.gni")
+import("//build/zbi/kernel_cmdline.gni")
+import("//build/zbi/zbi_input.gni")
+import("//zircon/kernel/lib/code-patching/code-patching.gni")
+import("//zircon/kernel/params.gni")
+import("//zircon/kernel/phys/devicetree_boot_test.gni")
+import("//zircon/kernel/phys/elf/kernel_elf_binary.gni")
+import("//zircon/kernel/phys/linuxboot-runtime/devicetree.gni")
+import("//zircon/kernel/phys/qemu.gni")
+import("//zircon/kernel/phys/qemu_kernel_test.gni")
+import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
+import("phys_zbi_test.gni")
+import("turducken_zbi_test.gni")
+
+# Used for turducken_cuckoo_test(), instructing tuducken tests, when the tests
+# finishes successfully it should boot the next kernel item in the boot zbi.
+kernel_cmdline("turducken-boot-next") {
+  testonly = true
+  args = [ "turducken.boot-next=true" ]
+}
+
+config("includes") {
+  visibility = [ ":*" ]
+  include_dirs = [ "." ]
+}
+
+# This provides a PhysMain function appropriate for zbi_test() targets.
+source_set("qemu-test-main") {
+  testonly = true
+  sources = [ "qemu-test-main.cc" ]
+  defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
+  deps = [
+    "..:boot-options",
+    "../output",
+    "../runtime",
+    "//zircon/kernel/lib/arch",
+    "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/libc",
+    "//zircon/system/ulib/uart",
+  ]
+  public_deps = [
+    # This is public to propagate its public_deps so dependents
+    # of qemu-test-main can use #include "test-main.h".
+    ":test-main",
+  ]
+}
+
+# This provides an environment that is bootstrapped from an input devicetree.
+# Appropriate for environments where devicetree is the boot protocol.
+source_set("devicetree-test-main") {
+  testonly = true
+  sources = [ "devicetree-test-main.cc" ]
+  defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
+  deps = [
+    "..:boot-options",
+    "../address-space",
+    "../linuxboot-runtime",
+    "../output",
+    "../runtime",
+    "//zircon/kernel/lib/arch",
+    "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/libc",
+    "//zircon/kernel/phys/allocation",
+    "//zircon/kernel/phys/lib/boot-shim",
+    "//zircon/system/ulib/uart",
+  ]
+  public_deps = [
+    # This is public to propagate its public_deps so dependents
+    # of qemu-test-main can use #include "test-main.h".
+    ":test-main",
+  ]
+}
+
+source_set("zbi-test-main") {
+  testonly = true
+  sources = [ "zbi-test-main.cc" ]
+  defines = [ "BOOT_TEST_SUCCESS_STRING=\"$boot_test_success_string\"" ]
+  public_deps = [ ":test-main" ]
+  deps = [
+    "../zbi-runtime:headers",
+    "//zircon/kernel/lib/libc",
+  ]
+}
+
+source_set("test-main") {
+  testonly = true
+  public = [ "test-main.h" ]
+  public_configs = [ ":includes" ]
+  public_deps = [
+    "../runtime",
+    "//zircon/kernel/lib/arch:headers",
+  ]
+}
+
+source_set("phys-unittest") {
+  testonly = true
+  public = [ "phys-unittest.h" ]
+  public_configs = [ ":includes" ]
+  public_deps = [
+    ":test-main",
+    "//zircon/kernel/lib/ktl",
+  ]
+  deps = [ "//zircon/kernel/lib/libc" ]
+}
+
+# Build a qemu_kernel_test(), devicetree_boot_test(), and zbi_test() from the
+# same sources.
+#
+# Generates a target with a name of the form "qemu-xxx" for the QEMU test,
+# "devicetree-xxx" for the devicetree test, and "zbi-xxx" for the ZBI test.
+template("common_test") {
+  qemu_kernel_test("qemu-$target_name") {
+    visibility = [ ":*" ]
+    forward_variables_from(invoker, "*", [ "target_name" ])
+  }
+
+  if (have_devicetree) {
+    devicetree_boot_test("devicetree-$target_name") {
+      visibility = [ ":*" ]
+      forward_variables_from(invoker, "*", [ "target_name" ])
+    }
+  }
+
+  phys_zbi_test("zbi-$target_name") {
+    forward_variables_from(invoker, "*", [ "target_name" ])
+  }
+
+  group(target_name) {
+    testonly = true
+    deps = [
+      ":qemu-$target_name",
+      ":zbi-$target_name",
+    ]
+
+    if (have_devicetree) {
+      deps += [ ":devicetree-$target_name" ]
+    }
+  }
+}
+
+common_test("hello-world-test") {
+  deps = [ ":hello-world-test.source" ]
+}
+
+source_set("hello-world-test.source") {
+  testonly = true
+  sources = [ "hello-world-test.cc" ]
+  defines = [ "LIB_ARCH_PRINTERS" ]
+  deps = [
+    ":test-main",
+    "//zircon/kernel/lib/libc",
+  ]
+}
+
+common_test("backtrace-test") {
+  sources = [
+    "asm-backtrace.S",
+    "backtrace-test.cc",
+  ]
+  deps = [
+    ":test-main",
+    "//sdk/lib/zbi-format",
+    "//zircon/kernel/lib/arch",
+    "//zircon/kernel/lib/libc",
+  ]
+}
+
+# Ideally we'd test all four combinations on arm64 and both combinations on
+# x86.  But the common library code is always compiled with shadow-call-stack
+# on arm64 so we can't disable the ABI support for it and with safe-stack on
+# x86 so we can't disable the ABI support for it there.  The start.S code
+# only enables extra stack support conditionally so as not to waste space, so
+# there isn't a good way to test non-default configurations.
+common_test("phys-unittests") {
+  sources = [
+    "phys-unittests.cc",
+    "stack-tests.cc",
+  ]
+  deps = [
+    ":phys-unittest",
+    ":test-main",
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/arch/test:kernel-tests",
+    "//zircon/kernel/lib/crypto:crypto-entropy-test",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+    "//zircon/kernel/lib/unittest",
+    "//zircon/kernel/tests:phys-tests",
+  ]
+}
+
+# The qemu_kernel_test only works on x86, but it's nowhere in deps.
+common_test("memory-test") {
+  sources = [ "phys-memory-test.cc" ]
+  deps = [
+    ":test-main",
+    "../address-space",
+    "../allocation",
+    "../memory:headers",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+  ]
+
+  # TODO(https://fxbug.dev/42079666): Remove if this doesn't help
+  # because that means the timeout is likely not the issue.
+  #
+  # Any changes to this timeout should be reflected in
+  # `//zircon/kernel/phys/linuxboot-runtime:devicetree-shim-memory-test`
+  timeout = 150
+}
+
+zbi_input("decompress-test-data") {
+  visibility = [ ":*" ]
+  testonly = true
+  type = "ramdisk"
+  args = [
+    "--compressed=zstd.max",
+    "--entry=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
+  ]
+}
+
+# Test the zbitl decompression code.
+#
+# This requires a zbi_input, so we only run it as a ZBI test.
+phys_zbi_test("zbi-decompress-test") {
+  sources = [ "decompress-test.cc" ]
+  deps = [
+    ":test-main",
+    "../address-space",
+    "../allocation",
+    "../memory:headers",
+    "../zbi-runtime",
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+    "//zircon/system/ulib/zx",
+  ]
+  data_deps = [ ":decompress-test-data" ]
+}
+
+# Test BootZbi::Load. We need a valid bootable ZBI to be handed off to the test.
+# The contents of the ZBI are otherwise unimportant.
+zbi_executable("boot-zbi-load-test") {
+  testonly = true
+  sources = [ "boot-zbi-load-test.cc" ]
+  deps = [
+    #":physboot-test-data.zbi",
+    ":test-main",
+    ":turducken",
+    "../address-space",
+    "../allocation",
+    "../boot-zbi",
+    "../zbi-runtime",
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+    "//zircon/kernel/lib/unittest",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+turducken_zbi_test("zbi-boot-zbi-load-test") {
+  kernel = ":boot-zbi-load-test"
+
+  if (toolchain_environment == "kernel.phys") {
+    sources = get_target_outputs(":zbi-hello-world-test.executable")
+
+    # Prefer `data_deps` since zbi_input() adds `zbi_input_barrier` metadata,
+    # preventing this zbi_executable()'s kernel item from being prepended.
+    data_deps = [ ":zbi-hello-world-test.executable" ]
+  }
+}
+
+source_set("turducken") {
+  testonly = true
+  public = [ "turducken.h" ]
+  public_configs = [ ":includes" ]
+  public_deps = [
+    "../allocation",
+    "../boot-zbi",
+    "../runtime",
+    "//sdk/lib/zbi-format",
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/arch",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+  ]
+  sources = [ "turducken.cc" ]
+  deps = [
+    ":zbi-test-main",
+    "../address-space",
+    "../memory:headers",
+    "../zbi-runtime",
+    "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/libc",
+  ]
+}
+
+zbi_executable("chain-load-test") {
+  visibility = [ ":*" ]
+  testonly = true
+  sources = [ "chain-load-test.cc" ]
+  deps = [ ":turducken" ]
+}
+
+turducken_zbi_test("zbi-chain-load-hello-world-test") {
+  kernel = ":chain-load-test"
+  if (toolchain_environment == "kernel.phys") {
+    sources = get_target_outputs(":zbi-hello-world-test.executable")
+
+    # Prefer `data_deps` since zbi_input() adds `zbi_input_barrier` metadata,
+    # preventing this zbi_executable()'s kernel item from being prepended.
+    data_deps = [ ":zbi-hello-world-test.executable" ]
+  }
+}
+
+core_tests_label = "//zircon/system/utest/core:core-tests.${default_kernel_test_image}.zbi($default_toolchain)"
+core_tests_zbi = get_label_info(core_tests_label, "target_out_dir") + "/" +
+                 get_label_info(core_tests_label, "name")
+
+turducken_zbi_test("zbi-chain-load-core-tests") {
+  kernel = ":chain-load-test"
+
+  sources = [ core_tests_zbi ]
+
+  # Prefer `data_deps` since `zhi_input` adds a `zbi_input_barrier`, preventing
+  # this zbi's kernel image from being prepended.
+  data_deps = [ core_tests_label ]
+
+  # Once it chain-loads Zircon, it will shut down by itself, but not
+  # necessarily really quickly since the tests take a little while to run.
+  timeout = false
+}
+
+zbi_executable("debugdata-boot-shim-test") {
+  visibility = [ ":*" ]
+  testonly = true
+  sources = [ "debugdata-boot-shim-test.cc" ]
+  deps = [
+    ":turducken",
+    "../elf",
+    "../lib/boot-shim",
+    "//zircon/kernel/lib/arch",
+  ]
+}
+
+# This brings the test program and the command-line to tell it to be the turkey
+# that publishes data for the duck to see.
+kernel_cmdline("debugdata-boot-shim-test.publish") {
+  visibility = [ ":*" ]
+  testonly = true
+  args = [ "debugdata.publish" ]
+  deps = [ ":debugdata-boot-shim-test" ]
+}
+
+# This just packs the same test as the turkey and the duck, the second instance
+# won't get the "publish" command line so it will check instead.
+turducken_zbi_test("zbi-debugdata-boot-shim-test") {
+  kernel = ":debugdata-boot-shim-test.publish"
+  if (toolchain_environment == "kernel.phys") {
+    sources = get_target_outputs(":debugdata-boot-shim-test")
+
+    # Prefer `data_deps` since zbi_input() adds `zbi_input_barrier` metadata,
+    # preventing this zbi_executable()'s kernel item from being prepended.
+    data_deps = [ ":debugdata-boot-shim-test" ]
+  }
+}
+
+# This is the duck inside the turkey below.  It checks for the debugdata item
+# and then hands off to its chicken: the hello-world test.
+turducken_zbi_test("debugdata-boot-shim-test.hello-world-test") {
+  visibility = [ ":*" ]
+  kernel = ":debugdata-boot-shim-test"
+  if (toolchain_environment == "kernel.phys") {
+    sources = get_target_outputs(":zbi-hello-world-test.executable")
+
+    # Prefer `data_deps` since zbi_input() adds `zbi_input_barrier` metadata,
+    # preventing this zbi_executable()'s kernel item from being prepended.
+    data_deps = [ ":zbi-hello-world-test.executable" ]
+  }
+}
+
+# This will add the debugdata, hand off the the duck above that checks it
+# and then hands off to hello-world-test.
+turducken_zbi_test("zbi-debugdata-boot-shim-hello-world-test") {
+  kernel = ":debugdata-boot-shim-test.publish"
+  data_deps = [ ":debugdata-boot-shim-test.hello-world-test.zbi" ]
+  zbi_files = get_target_outputs(data_deps[0])
+  sources = [ zbi_files[0] ]
+}
+
+zbi_executable("turducken-test") {
+  visibility = [ ":*" ]
+  testonly = true
+  sources = [ "turducken-test.cc" ]
+  deps = [ ":turducken" ]
+  data_deps = [ ":turducken-cmdline" ]
+}
+
+kernel_cmdline("turducken-cmdline") {
+  args = [
+    "turducken-test.smoke",
+    "turducken-test.flavor=turkey",
+  ]
+}
+
+mobius_turducken_test("turducken-zbi-test") {
+  kernel = ":turducken-test"
+  timeout = 300  # 5min
+}
+
+phys_zbi_test("zbi-phys-exception-test") {
+  sources = [ "phys-exception-test.cc" ]
+  deps = [
+    ":test-main",
+    "//zircon/kernel/lib/libc",
+  ]
+}
+
+qemu_kernel_test("qemu-phys-exception-test") {
+  sources = [ "phys-exception-test.cc" ]
+  deps = [
+    ":test-main",
+    "../runtime",
+    "//zircon/kernel/lib/libc",
+  ]
+}
+
+# turkey
+zbi_executable("trampoline-boot-test") {
+  testonly = true
+  sources = [ "trampoline-boot-test.cc" ]
+  deps = [
+    ":turducken",
+    "../allocation",
+    "../boot-zbi",
+    "//src/lib/zbitl",
+    "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/libc",
+    "//zircon/system/ulib/pretty",
+    "//zircon/system/ulib/zx",
+  ]
+  data_deps = [ ":trampoline-cmdline" ]
+}
+
+kernel_cmdline("trampoline-cmdline") {
+  testonly = true
+  visibility = [ ":*" ]
+
+  # Number of times to perform chain loading after initial bootstrapping.
+  # Currently in x86(with kvm) it takes ~40 secs to chain load 100 times,
+  # the biggest time consumption being printing to serial.
+  # On arm64, 80 iterations occasionally takes over 5 minutes (boot
+  # performance appears to have regressed since March 2023)
+  # so 50 leaves a little headroom for variance in performance, with a
+  # 5 min timeout leaves roughly 6 sec per iteration which should have
+  # enough spare time per iteration.
+  args = [ "trampoline.user_total_iters=50" ]
+}
+
+mobius_turducken_test("trampoline-boot-zbi-test") {
+  kernel = ":trampoline-boot-test"
+  timeout = 300  # 5min
+}
+
+turducken_cuckoo_test("turducken-boot-next-zbi-test") {
+  boot_zbi = ":turducken-zbi-test.zbi"
+  next_zbi = ":zbi-hello-world-test.zbi"
+}
+
+group("phys-test") {
+  testonly = true
+  deps = [
+    ":backtrace-test",
+    ":hello-world-test",
+    ":phys-unittests",
+    ":qemu-phys-exception-test",
+    ":trampoline-boot-zbi-test",
+    ":turducken-boot-next-zbi-test",
+    ":turducken-zbi-test",
+    ":zbi-boot-zbi-load-test",
+    ":zbi-chain-load-core-tests",
+    ":zbi-chain-load-hello-world-test",
+    ":zbi-debugdata-boot-shim-hello-world-test",
+    ":zbi-debugdata-boot-shim-test",
+    ":zbi-decompress-test",
+    ":zbi-memory-test",
+    ":zbi-phys-exception-test",
+    "../handoff-prep:tests",
+    "../physboot:tests",
+    "code-patching",
+    "elf-loading",
+    "linux-boot-config:tests",
+    "//zircon/kernel/arch/$zircon_cpu/phys:tests",
+  ]
+
+  if (have_devicetree) {
+    deps += [ ":devicetree-memory-test" ]
+  }
+
+  if (current_cpu == "x64") {
+    # Only x86 gets memory info directly from the legacy boot environments.
+    deps += [ ":qemu-memory-test" ]
+  }
+}
+
+if (current_toolchain == default_toolchain) {
+  group("test") {
+    testonly = true
+    deps = [
+      ":phys-test($phys_toolchain)",
+
+      # Debug Data propagation to userspace.
+      "debugdata-propagation:early-boot-debugdata-zbi-test",
+    ]
+  }
+}
+
+foreach(cpu, standard_fuchsia_cpus) {
+  group(cpu) {
+    testonly = true
+    public_deps = [ ":test(//zircon/kernel/phys:kernel.phys_$cpu)" ]
+  }
+}

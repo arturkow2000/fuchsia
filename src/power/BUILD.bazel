@@ -1,0 +1,40 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/cpu-manager.bootstrap_shard.cml",
+        "meta/power-framework-eager.shard.cml",
+        "meta/power-framework.shard.cml",
+        "meta/sag.shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+test_suite(
+    name = "target_tests",
+    tests = [
+        "//src/power/broker:tests",
+        "//src/power/broker/client:tests",
+        "//src/power/broker/testing:tests",
+        "//src/power/broker/tests/integration:tests",
+        "//src/power/cpu-manager/energy_model_config/parser:energy-model-config-parser-tests",
+        "//src/power/metrics-logger:tests",
+        "//src/power/shutdown-shim/tests",
+        "//src/power/testing/fake-activity-governor:tests",
+        "//src/power/testing/thermal-test-control:tests",
+        "//src/power/testing/topology-test-daemon/tests",
+        "//src/power/tools/cli:tests",
+    ],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [
+        "//src/power/cpu-manager/energy_model_config/parser:parser_host_test",
+        "//src/power/cpu-manager/energy_model_config/validator:validator_test",
+    ],
+)

@@ -1,0 +1,1759 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use crate::mm::barrier::{BarrierType, system_barrier};
+use crate::mm::debugger::notify_debugger_of_module_list;
+use crate::mm::{
+    DesiredAddress, FutexKey, IOVecPtr, MappingName, MappingOptions, MembarrierType,
+    MemoryAccessorExt, MremapFlags, MsyncFlags, PAGE_SIZE, PrivateFutexKey, ProtectionFlags,
+    SharedFutexKey,
+};
+use crate::security;
+use crate::syscalls::time::TimeSpecPtr;
+use crate::task::{CurrentTask, ProcessEntryRef, confirm_fs_syscall_trace_if};
+use crate::time::TargetTime;
+use crate::time::utc::estimate_boot_deadline_from_utc;
+use crate::vfs::buffers::{OutputBuffer, UserBuffersInputBuffer, UserBuffersOutputBuffer};
+use crate::vfs::{FdNumber, PidFdFileObject};
+use fuchsia_runtime::UtcTimeline;
+use linux_uapi::MLOCK_ONFAULT;
+use starnix_logging::{CATEGORY_STARNIX_MM, log_trace, track_stub};
+use starnix_syscalls::SyscallArg;
+use starnix_types::time::{duration_from_timespec, time_from_timespec};
+use starnix_uapi::auth::{PTRACE_MODE_ATTACH_REALCREDS, PTRACE_MODE_READ_REALCREDS};
+use starnix_uapi::errors::{EINTR, Errno};
+use starnix_uapi::personality::PersonalityFlags;
+use starnix_uapi::user_address::{UserAddress, UserRef};
+use starnix_uapi::user_value::UserValue;
+use starnix_uapi::{
+    FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE,
+    FUTEX_CMP_REQUEUE_PI, FUTEX_LOCK_PI, FUTEX_LOCK_PI2, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE,
+    FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAIT_REQUEUE_PI,
+    FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP, MAP_ANONYMOUS, MAP_DENYWRITE, MAP_FIXED,
+    MAP_FIXED_NOREPLACE, MAP_GROWSDOWN, MAP_LOCKED, MAP_NORESERVE, MAP_POPULATE, MAP_PRIVATE,
+    MAP_SHARED, MAP_SHARED_VALIDATE, MAP_STACK, MAP_TYPE, PROT_EXEC, errno, error,
+    robust_list_head, tid_t, uapi,
+};
+use zx;
+
+#[cfg(target_arch = "x86_64")]
+use starnix_uapi::MAP_32BIT;
+
+// Returns any platform-specific mmap flags. This is a separate function because as of this writing
+// "attributes on expressions are experimental."
+#[cfg(target_arch = "x86_64")]
+fn get_valid_platform_mmap_flags() -> u32 {
+    MAP_32BIT
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn get_valid_platform_mmap_flags() -> u32 {
+    0
+}
+
+/// sys_mmap takes a mutable reference to current_task because it may modify the IP register.
+pub fn sys_mmap(
+    current_task: &mut CurrentTask,
+    addr: UserAddress,
+    length: usize,
+    prot: u32,
+    flags: u32,
+    fd: FdNumber,
+    offset: u64,
+) -> Result<UserAddress, Errno> {
+    let user_address = do_mmap(current_task, addr, length, prot, flags, fd, offset)?;
+    // Use the requested `prot` rather than the effective protection, which may include `PROT_EXEC`
+    // implied by `READ_IMPLIES_EXEC`: dynamic linkers request `PROT_EXEC` explicitly.
+    if prot & PROT_EXEC != 0 {
+        // Possibly loads a new module. Notify debugger for the change.
+        // We only care about dynamic linker loading modules for now, which uses mmap. In the future
+        // we might want to support unloading modules in munmap or JIT compilation in mprotect.
+        notify_debugger_of_module_list(current_task)?;
+    }
+    Ok(user_address)
+}
+
+/// Returns whether [`ProtectionFlags::READ`] implies [`ProtectionFlags::EXEC`] for
+/// `current_task`, i.e. whether the [`PersonalityFlags::READ_IMPLIES_EXEC`] personality flag is
+/// set.
+///
+/// `personality(2)`:
+/// > READ_IMPLIES_EXEC (since Linux 2.6.8)
+/// >        With this flag set, PROT_READ implies PROT_EXEC for mmap(2).
+///
+/// TODO(https://fxbug.dev/508555755): `READ_IMPLIES_EXEC` should be cleared when executing a
+/// program with more privileges (e.g. set-user-ID, or with an SELinux domain transition).
+fn read_implies_exec(current_task: &CurrentTask) -> bool {
+    current_task.thread_group().read().personality.contains(PersonalityFlags::READ_IMPLIES_EXEC)
+}
+
+pub fn do_mmap(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    length: usize,
+    prot: u32,
+    flags: u32,
+    fd: FdNumber,
+    offset: u64,
+) -> Result<UserAddress, Errno> {
+    let mut prot_flags = ProtectionFlags::from_access_bits(prot).ok_or_else(|| {
+        track_stub!(TODO("https://fxbug.dev/322874211"), "mmap parse protection", prot);
+        errno!(EINVAL)
+    })?;
+
+    let file = if flags & MAP_ANONYMOUS != 0 {
+        None
+    } else {
+        let file = current_task.get_file(fd)?;
+        confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
+        Some(file)
+    };
+
+    // With `READ_IMPLIES_EXEC`, `PROT_READ` implies `PROT_EXEC` (see personality(2)). Files that
+    // cannot be executed (e.g. on a `noexec` mount), or whose `mmap()` can't map them executable
+    // (e.g. binder or io_uring files), are still mapped, without `PROT_EXEC`.
+    if prot_flags.contains(ProtectionFlags::READ)
+        && read_implies_exec(current_task)
+        && file.as_ref().is_none_or(|file| file.can_exec() && file.ops().can_map_executable())
+    {
+        prot_flags |= ProtectionFlags::EXEC;
+    }
+
+    let map_type = flags & MAP_TYPE;
+    if !matches!(map_type, MAP_PRIVATE | MAP_SHARED | MAP_SHARED_VALIDATE) {
+        return error!(EINVAL);
+    }
+    // `MAP_SHARED_VALIDATE` is only accepted for file-backed mappings.
+    if map_type == MAP_SHARED_VALIDATE && file.is_none() {
+        return error!(EINVAL);
+    }
+    // `MAP_GROWSDOWN` is only allowed for private anonymous mappings. File-backed mappings with
+    // `MAP_GROWSDOWN` are rejected in `FileObject::mmap()`, after file access checks.
+    if flags & MAP_GROWSDOWN != 0 && file.is_none() && map_type != MAP_PRIVATE {
+        return error!(EINVAL);
+    }
+    if length == 0 {
+        return error!(EINVAL);
+    }
+    if offset % *PAGE_SIZE != 0 {
+        return error!(EINVAL);
+    }
+
+    // Unsupported flags are only reported once the other arguments have been validated.
+    let valid_flags: u32 = get_valid_platform_mmap_flags()
+        | MAP_PRIVATE
+        | MAP_SHARED
+        | MAP_SHARED_VALIDATE
+        | MAP_ANONYMOUS
+        | MAP_FIXED
+        | MAP_FIXED_NOREPLACE
+        | MAP_POPULATE
+        | MAP_NORESERVE
+        | MAP_STACK
+        | MAP_DENYWRITE
+        | MAP_GROWSDOWN
+        | MAP_LOCKED;
+    if flags & !valid_flags != 0 {
+        if map_type == MAP_SHARED_VALIDATE {
+            return error!(EOPNOTSUPP);
+        }
+        track_stub!(TODO("https://fxbug.dev/322873638"), "mmap check flags", flags);
+        return error!(EINVAL);
+    }
+
+    let page_size = *PAGE_SIZE as usize;
+    let length_aligned =
+        length.checked_add(page_size - 1).ok_or_else(|| errno!(ENOMEM))? & !(page_size - 1);
+    let rlimit_as = current_task
+        .thread_group()
+        .get_rlimit(starnix_uapi::resource_limits::Resource::AS) as usize;
+    let mm = current_task.mm()?;
+    if rlimit_as != usize::MAX && mm.get_total_usage().saturating_add(length_aligned) > rlimit_as {
+        return error!(ENOMEM);
+    }
+
+    // TODO(tbodt): should we consider MAP_NORESERVE?
+
+    let addr = match (addr, flags & MAP_FIXED != 0, flags & MAP_FIXED_NOREPLACE != 0) {
+        (UserAddress::NULL, false, false) => DesiredAddress::Any,
+        (addr, false, false) => DesiredAddress::Hint(addr),
+        (addr, _, true) => DesiredAddress::Fixed(addr),
+        (addr, true, false) => DesiredAddress::FixedOverwrite(addr),
+    };
+
+    let memory_offset = if flags & MAP_ANONYMOUS != 0 { 0 } else { offset };
+
+    let mut options = MappingOptions::empty();
+    if flags & MAP_SHARED != 0 {
+        options |= MappingOptions::SHARED;
+    }
+    if flags & MAP_ANONYMOUS != 0 {
+        options |= MappingOptions::ANONYMOUS;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if flags & MAP_FIXED == 0 && flags & MAP_32BIT != 0 {
+        options |= MappingOptions::LOWER_32BIT;
+    }
+    if flags & MAP_GROWSDOWN != 0 {
+        options |= MappingOptions::GROWSDOWN;
+    }
+    if flags & MAP_POPULATE != 0 {
+        options |= MappingOptions::POPULATE;
+    }
+    if flags & MAP_LOCKED != 0 {
+        // The kernel isn't expected to return an error if locking fails with this flag, so for now
+        // this implementation will always fail to lock memory even if mapping succeeds.
+        track_stub!(TODO("https://fxbug.dev/406377606"), "MAP_LOCKED");
+    }
+
+    security::mmap_file(current_task, file.as_ref(), prot_flags, options)?;
+    if let DesiredAddress::Fixed(addr) | DesiredAddress::FixedOverwrite(addr) = addr {
+        if !addr.is_aligned(*PAGE_SIZE) {
+            return error!(EINVAL);
+        }
+        security::mmap_addr(current_task, addr)?;
+    }
+
+    if flags & MAP_ANONYMOUS != 0 {
+        fuchsia_trace::duration!(
+            CATEGORY_STARNIX_MM,
+            "AnonymousMmap",
+            "prot" => prot,
+            "map_fixed" => (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0,
+        );
+        current_task.mm()?.map_anonymous(addr, length, prot_flags, options, MappingName::None)
+    } else {
+        let file = file.expect("file retrieved above for file-backed mapping");
+        fuchsia_trace::duration!(
+            CATEGORY_STARNIX_MM,
+            "FileBackedMmap",
+            "fs" => std::str::from_utf8(file.fs.name()).unwrap_or("<non-utf8>"),
+            "prot" => prot,
+            "map_fixed" => (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0,
+        );
+        // TODO(tbodt): maximize protection flags so that mprotect works
+        file.mmap(current_task, addr, memory_offset, length, prot_flags, options)
+    }
+}
+
+pub fn sys_mprotect(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    length: usize,
+    prot: u32,
+) -> Result<(), Errno> {
+    let prot_flags = ProtectionFlags::from_bits(prot).ok_or_else(|| {
+        track_stub!(TODO("https://fxbug.dev/322874672"), "mprotect parse protection", prot);
+        errno!(EINVAL)
+    })?;
+    current_task.mm()?.protect(current_task, addr, length, prot_flags)?;
+    Ok(())
+}
+
+pub fn sys_mremap(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    old_length: usize,
+    new_length: usize,
+    flags: u32,
+    new_addr: UserAddress,
+) -> Result<UserAddress, Errno> {
+    let flags = MremapFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL))?;
+    let addr =
+        current_task.mm()?.remap(current_task, addr, old_length, new_length, flags, new_addr)?;
+    Ok(addr)
+}
+
+pub fn sys_munmap(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    length: usize,
+) -> Result<(), Errno> {
+    current_task.mm()?.unmap(addr, length)?;
+    Ok(())
+}
+
+pub fn sys_msync(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    length: usize,
+    flags: u32,
+) -> Result<(), Errno> {
+    let flags = MsyncFlags::from_bits_retain(flags);
+    current_task.mm()?.msync(current_task, addr, length, flags)
+}
+
+pub fn sys_madvise(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    length: usize,
+    advice: u32,
+) -> Result<(), Errno> {
+    current_task.mm()?.madvise(current_task, addr, length, advice)?;
+    Ok(())
+}
+
+pub fn sys_process_madvise(
+    _current_task: &CurrentTask,
+    _pidfd: FdNumber,
+    _iovec_addr: IOVecPtr,
+    _iovec_count: UserValue<i32>,
+    _advice: UserValue<i32>,
+    _flags: UserValue<u32>,
+) -> Result<usize, Errno> {
+    track_stub!(TODO("https://fxbug.dev/409060664"), "process_madvise");
+    error!(ENOSYS)
+}
+
+pub fn sys_brk(current_task: &CurrentTask, addr: UserAddress) -> Result<UserAddress, Errno> {
+    current_task.mm()?.set_brk(current_task, addr)
+}
+
+pub fn sys_process_vm_readv(
+    current_task: &CurrentTask,
+    tid: tid_t,
+    local_iov_addr: IOVecPtr,
+    local_iov_count: UserValue<i32>,
+    remote_iov_addr: IOVecPtr,
+    remote_iov_count: UserValue<i32>,
+    flags: usize,
+) -> Result<usize, Errno> {
+    if flags != 0 {
+        return error!(EINVAL);
+    }
+
+    // Source and destination are allowed to be of different length. It is valid to use a nullptr if
+    // the associated length is 0. Thus, if either source or destination length is 0 and nullptr,
+    // make sure to return Ok(0) before doing any other validation/operations.
+    if (local_iov_count == 0 && local_iov_addr.is_null())
+        || (remote_iov_count == 0 && remote_iov_addr.is_null())
+    {
+        return Ok(0);
+    }
+
+    let remote_task = current_task.get_task(tid)?;
+
+    current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &remote_task)?;
+    let remote_mm = remote_task.mm().ok();
+
+    let local_iov = current_task.read_iovec(local_iov_addr, local_iov_count)?;
+    let remote_iov = current_task.read_iovec(remote_iov_addr, remote_iov_count)?;
+    log_trace!(
+        "process_vm_readv(tid={}, local_iov={:?}, remote_iov={:?})",
+        tid,
+        local_iov,
+        remote_iov
+    );
+
+    track_stub!(TODO("https://fxbug.dev/322874765"), "process_vm_readv single-copy");
+    // According to the man page, this syscall was added to Linux specifically to
+    // avoid doing two copies like other IPC mechanisms require. We should avoid this too at some
+    // point.
+    let mut output = UserBuffersOutputBuffer::unified_new(current_task, local_iov)?;
+    if current_task.has_same_address_space(remote_mm.as_ref()) {
+        let mut input = UserBuffersInputBuffer::unified_new(current_task, remote_iov)?;
+        output.write_buffer(&mut input)
+    } else {
+        let remote_mm = remote_mm.ok_or_else(|| errno!(ESRCH))?;
+        let mut input = UserBuffersInputBuffer::syscall_new(&remote_mm, remote_iov)?;
+        output.write_buffer(&mut input)
+    }
+}
+
+pub fn sys_process_vm_writev(
+    current_task: &CurrentTask,
+    tid: tid_t,
+    local_iov_addr: IOVecPtr,
+    local_iov_count: UserValue<i32>,
+    remote_iov_addr: IOVecPtr,
+    remote_iov_count: UserValue<i32>,
+    flags: usize,
+) -> Result<usize, Errno> {
+    if flags != 0 {
+        return error!(EINVAL);
+    }
+
+    // Source and destination are allowed to be of different length. It is valid to use a nullptr if
+    // the associated length is 0. Thus, if either source or destination length is 0 and nullptr,
+    // make sure to return Ok(0) before doing any other validation/operations.
+    if (local_iov_count == 0 && local_iov_addr.is_null())
+        || (remote_iov_count == 0 && remote_iov_addr.is_null())
+    {
+        return Ok(0);
+    }
+
+    let remote_task = current_task.get_task(tid)?;
+
+    current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &remote_task)?;
+    let remote_mm = remote_task.mm().ok();
+
+    let local_iov = current_task.read_iovec(local_iov_addr, local_iov_count)?;
+    let remote_iov = current_task.read_iovec(remote_iov_addr, remote_iov_count)?;
+    log_trace!(
+        "sys_process_vm_writev(tid={}, local_iov={:?}, remote_iov={:?})",
+        tid,
+        local_iov,
+        remote_iov
+    );
+
+    track_stub!(TODO("https://fxbug.dev/322874339"), "process_vm_writev single-copy");
+    // NB: According to the man page, this syscall was added to Linux specifically to
+    // avoid doing two copies like other IPC mechanisms require. We should avoid this too at some
+    // point.
+    let mut input = UserBuffersInputBuffer::unified_new(current_task, local_iov)?;
+    if current_task.has_same_address_space(remote_mm.as_ref()) {
+        let mut output = UserBuffersOutputBuffer::unified_new(current_task, remote_iov)?;
+        output.write_buffer(&mut input)
+    } else {
+        let remote_mm = remote_mm.ok_or_else(|| errno!(ESRCH))?;
+        let mut output = UserBuffersOutputBuffer::syscall_new(&remote_mm, remote_iov)?;
+        output.write_buffer(&mut input)
+    }
+}
+
+pub fn sys_process_mrelease(
+    current_task: &CurrentTask,
+    pidfd: FdNumber,
+    flags: u32,
+) -> Result<(), Errno> {
+    if flags != 0 {
+        return error!(EINVAL);
+    }
+    let file = current_task.get_file(pidfd)?;
+    // From <https://man7.org/linux/man-pages/man2/process_mrelease.2.html>:
+    //
+    //   The pidfd argument is a PID file descriptor (see pidfd_open(2)) that
+    //   refers to the process whose memory is to be released.
+    //   ...
+    //   EBADF  pidfd is not a valid PID file descriptor.
+    //
+    // Unlike `pidfd_send_signal(2)`, `process_mrelease(2)` only accepts PID file
+    // descriptors and rejects `/proc/<pid>` directory file descriptors.
+    let pidfd_file = file.downcast_file::<PidFdFileObject>().ok_or_else(|| errno!(EBADF))?;
+    let pid = pidfd_file.pid();
+    let Some(ProcessEntryRef::Process(thread_group)) = pid.get_process() else {
+        return error!(ESRCH);
+    };
+
+    let mm = {
+        let thread_group_state = thread_group.read();
+        // From <https://man7.org/linux/man-pages/man2/process_mrelease.2.html>:
+        //
+        //   EINVAL The memory of the task cannot be released because the
+        //          process is not exiting, or by other reasons.
+        if thread_group.is_running() {
+            return error!(EINVAL);
+        }
+
+        // Find any remaining task in the thread group that still references the shared
+        // `MemoryManager`. Once all tasks in the thread group have cleared their `mm` in
+        // `CurrentTask::exit` (including zombie processes), `process_mrelease(2)` fails with
+        // `ESRCH`.
+        thread_group_state
+            .tasks()
+            .into_iter()
+            .find_map(|task| task.mm().ok())
+            .ok_or_else(|| errno!(ESRCH))?
+    };
+    mm.mrelease()
+}
+
+pub fn sys_membarrier(
+    current_task: &CurrentTask,
+    cmd: uapi::membarrier_cmd,
+    _flags: u32,
+    _cpu_id: i32,
+) -> Result<u32, Errno> {
+    match cmd {
+        // This command returns a bit mask of all supported commands.
+        // We support everything except for the RSEQ family.
+        uapi::membarrier_cmd_MEMBARRIER_CMD_QUERY => Ok(uapi::membarrier_cmd_MEMBARRIER_CMD_GLOBAL
+            | uapi::membarrier_cmd_MEMBARRIER_CMD_GLOBAL_EXPEDITED
+            | uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
+            | uapi::membarrier_cmd_MEMBARRIER_CMD_PRIVATE_EXPEDITED
+            | uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+            | uapi::membarrier_cmd_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
+            | uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE),
+        // Global and global expedited barriers are treated identically. We don't track
+        // registration for global expedited barriers currently.
+        uapi::membarrier_cmd_MEMBARRIER_CMD_GLOBAL
+        | uapi::membarrier_cmd_MEMBARRIER_CMD_GLOBAL_EXPEDITED => {
+            system_barrier(BarrierType::DataMemory);
+            Ok(0)
+        }
+        // Global registration commands are ignored.
+        uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED => Ok(0),
+        uapi::membarrier_cmd_MEMBARRIER_CMD_PRIVATE_EXPEDITED => {
+            // A private expedited barrier is only issued if the address space is registered
+            // for these barriers.
+            if current_task.mm()?.membarrier_private_expedited_registered(MembarrierType::Memory) {
+                // If a barrier is requested, issue a global barrier.
+                system_barrier(BarrierType::DataMemory);
+                Ok(0)
+            } else {
+                error!(EPERM)
+            }
+        }
+        // Private sync core barriers are treated as global instruction stream barriers.
+        uapi::membarrier_cmd_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
+            if current_task.mm()?.membarrier_private_expedited_registered(MembarrierType::SyncCore)
+            {
+                system_barrier(BarrierType::InstructionStream);
+                Ok(0)
+            } else {
+                error!(EPERM)
+            }
+        }
+        uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED => {
+            let _ =
+                current_task.mm()?.register_membarrier_private_expedited(MembarrierType::Memory)?;
+            Ok(0)
+        }
+
+        uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
+            let _ = current_task
+                .mm()?
+                .register_membarrier_private_expedited(MembarrierType::SyncCore)?;
+            Ok(0)
+        }
+        uapi::membarrier_cmd_MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ => {
+            track_stub!(TODO("https://fxbug.dev/447158570"), "membarrier rseq");
+            error!(ENOSYS)
+        }
+        uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ => {
+            track_stub!(TODO("https://fxbug.dev/447158570"), "membarrier rseq");
+            error!(ENOSYS)
+        }
+        _ => error!(EINVAL),
+    }
+}
+
+pub fn sys_futex(
+    current_task: &mut CurrentTask,
+    addr: UserAddress,
+    op: u32,
+    value: u32,
+    timeout_or_value2: SyscallArg,
+    addr2: UserAddress,
+    value3: u32,
+) -> Result<usize, Errno> {
+    if op & FUTEX_PRIVATE_FLAG != 0 {
+        do_futex::<PrivateFutexKey>(current_task, addr, op, value, timeout_or_value2, addr2, value3)
+    } else {
+        do_futex::<SharedFutexKey>(current_task, addr, op, value, timeout_or_value2, addr2, value3)
+    }
+}
+
+fn do_futex<Key: FutexKey>(
+    current_task: &mut CurrentTask,
+    addr: UserAddress,
+    op: u32,
+    value: u32,
+    timeout_or_value2: SyscallArg,
+    addr2: UserAddress,
+    value3: u32,
+) -> Result<usize, Errno> {
+    let futexes = &current_task.kernel().shared_futexes;
+    let cmd = op & (FUTEX_CMD_MASK as u32);
+
+    let is_realtime = match (cmd, op & FUTEX_CLOCK_REALTIME != 0) {
+        // This option bit can be employed only with the FUTEX_WAIT_BITSET, FUTEX_WAIT_REQUEUE_PI,
+        // (since Linux 4.5) FUTEX_WAIT, and (since Linux 5.14) FUTEX_LOCK_PI2 operations.
+        (FUTEX_WAIT_BITSET | FUTEX_WAIT_REQUEUE_PI | FUTEX_WAIT | FUTEX_LOCK_PI2, true) => true,
+        (_, true) => return error!(EINVAL),
+
+        // FUTEX_LOCK_PI always uses realtime.
+        (FUTEX_LOCK_PI, _) => true,
+
+        (_, false) => false,
+    };
+
+    // The timeout is interpreted differently by WAIT and WAIT_BITSET: WAIT takes a
+    // timeout and WAIT_BITSET takes a deadline.
+    let utime = TimeSpecPtr::new(current_task, timeout_or_value2);
+    let read_timespec = |current_task: &CurrentTask| {
+        if utime.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(current_task.read_multi_arch_object(utime)?))
+        }
+    };
+    let read_timeout = |current_task: &CurrentTask| -> Result<Option<zx::MonotonicInstant>, Errno> {
+        let Some(timespec) = read_timespec(current_task)? else {
+            return Ok(None);
+        };
+        let timeout = duration_from_timespec(timespec);
+        let deadline = zx::MonotonicInstant::after(timeout?);
+        if is_realtime {
+            // Since this is a timeout, waiting on the monotonic timeline before it's paused is
+            // just as good as actually estimating UTC here.
+            track_stub!(TODO("https://fxbug.dev/356912301"), "FUTEX_CLOCK_REALTIME timeout");
+        }
+        Ok(Some(deadline))
+    };
+    let read_deadline = |current_task: &CurrentTask| -> Result<Option<TargetTime>, Errno> {
+        let Some(timespec) = read_timespec(current_task)? else {
+            return Ok(None);
+        };
+        if is_realtime {
+            Ok(Some(TargetTime::RealTime(time_from_timespec::<UtcTimeline>(timespec)?)))
+        } else {
+            Ok(Some(TargetTime::Monotonic(time_from_timespec::<zx::MonotonicTimeline>(timespec)?)))
+        }
+    };
+
+    match cmd {
+        FUTEX_WAIT => {
+            let deadline = read_timeout(current_task)?.map(TargetTime::Monotonic);
+            let bitset = FUTEX_BITSET_MATCH_ANY;
+            do_futex_wait_with_restart::<Key>(current_task, addr, value, bitset, deadline)?;
+            Ok(0)
+        }
+        FUTEX_WAKE => {
+            futexes.wake::<Key>(current_task, addr, value as usize, FUTEX_BITSET_MATCH_ANY)
+        }
+        FUTEX_WAKE_OP => {
+            track_stub!(TODO("https://fxbug.dev/361181940"), "FUTEX_WAKE_OP");
+            error!(ENOSYS)
+        }
+        FUTEX_WAIT_BITSET => {
+            if value3 == 0 {
+                return error!(EINVAL);
+            }
+            let deadline = read_deadline(current_task)?;
+            do_futex_wait_with_restart::<Key>(current_task, addr, value, value3, deadline)?;
+            Ok(0)
+        }
+        FUTEX_WAKE_BITSET => {
+            if value3 == 0 {
+                return error!(EINVAL);
+            }
+            futexes.wake::<Key>(current_task, addr, value as usize, value3)
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            let wake_count = value as usize;
+            let requeue_count: usize = timeout_or_value2.into();
+            if wake_count > i32::MAX as usize || requeue_count > i32::MAX as usize {
+                return error!(EINVAL);
+            }
+            let expected_value = if cmd == FUTEX_CMP_REQUEUE { Some(value3) } else { None };
+            futexes.requeue::<Key>(
+                current_task,
+                addr,
+                wake_count,
+                requeue_count,
+                addr2,
+                expected_value,
+            )
+        }
+        FUTEX_WAIT_REQUEUE_PI => {
+            track_stub!(TODO("https://fxbug.dev/361181558"), "FUTEX_WAIT_REQUEUE_PI");
+            error!(ENOSYS)
+        }
+        FUTEX_CMP_REQUEUE_PI => {
+            track_stub!(TODO("https://fxbug.dev/361181773"), "FUTEX_CMP_REQUEUE_PI");
+            error!(ENOSYS)
+        }
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
+            let deadline = read_timeout(current_task)?.unwrap_or(zx::MonotonicInstant::INFINITE);
+            futexes.lock_pi::<Key>(current_task, addr, deadline)?;
+            Ok(0)
+        }
+        FUTEX_TRYLOCK_PI => {
+            track_stub!(TODO("https://fxbug.dev/361175318"), "FUTEX_TRYLOCK_PI");
+            error!(ENOSYS)
+        }
+        FUTEX_UNLOCK_PI => {
+            futexes.unlock_pi::<Key>(current_task, addr)?;
+            Ok(0)
+        }
+        _ => {
+            track_stub!(TODO("https://fxbug.dev/322875124"), "futex unknown command", cmd);
+            error!(ENOSYS)
+        }
+    }
+}
+
+fn do_futex_wait_with_restart<Key: FutexKey>(
+    current_task: &mut CurrentTask,
+    addr: UserAddress,
+    value: u32,
+    mask: u32,
+    deadline: Option<TargetTime>,
+) -> Result<(), Errno> {
+    let futexes = &current_task.kernel().shared_futexes;
+    let result = match deadline {
+        None => {
+            futexes.wait::<Key>(current_task, addr, value, mask, zx::MonotonicInstant::INFINITE)
+        }
+        Some(TargetTime::Monotonic(mono_deadline)) => {
+            futexes.wait::<Key>(current_task, addr, value, mask, mono_deadline)
+        }
+        Some(TargetTime::BootInstant(boot_deadline)) => {
+            let timer_slack = current_task.read().get_timerslack();
+            futexes.wait_boot::<Key>(current_task, addr, value, mask, boot_deadline, timer_slack)
+        }
+        Some(TargetTime::RealTime(utc_deadline)) => {
+            // Convert real time deadlines to boot time deadlines since waiting using a UTC deadline is unsupported.
+            let (boot_deadline, _) = estimate_boot_deadline_from_utc(utc_deadline);
+            let timer_slack = current_task.read().get_timerslack();
+            futexes.wait_boot::<Key>(current_task, addr, value, mask, boot_deadline, timer_slack)
+        }
+    };
+    match result {
+        Err(err) if err == EINTR => {
+            if let Some(deadline) = deadline {
+                current_task.set_syscall_restart_func(move |current_task| {
+                    do_futex_wait_with_restart::<Key>(
+                        current_task,
+                        addr,
+                        value,
+                        mask,
+                        Some(deadline),
+                    )
+                });
+                error!(ERESTART_RESTARTBLOCK)
+            } else {
+                error!(ERESTARTSYS)
+            }
+        }
+        result => result,
+    }
+}
+
+pub fn sys_get_robust_list(
+    current_task: &CurrentTask,
+    tid: tid_t,
+    user_head_ptr: UserRef<UserAddress>,
+    user_len_ptr: UserRef<usize>,
+) -> Result<(), Errno> {
+    if tid < 0 {
+        return error!(EINVAL);
+    }
+    if user_head_ptr.is_null() || user_len_ptr.is_null() {
+        return error!(EFAULT);
+    }
+    let task = if tid == 0 {
+        current_task.task.clone()
+    } else {
+        let task = current_task.get_task(tid)?;
+        current_task.check_ptrace_access_mode(PTRACE_MODE_READ_REALCREDS, &task)?;
+        task
+    };
+    current_task.write_object(user_head_ptr, &task.read().robust_list_head.addr())?;
+    current_task.write_object(user_len_ptr, &std::mem::size_of::<robust_list_head>())?;
+    Ok(())
+}
+
+pub fn sys_set_robust_list(
+    current_task: &CurrentTask,
+    user_head: UserRef<robust_list_head>,
+    len: usize,
+) -> Result<(), Errno> {
+    if len != std::mem::size_of::<robust_list_head>() {
+        return error!(EINVAL);
+    }
+    current_task.write().robust_list_head = user_head.into();
+    Ok(())
+}
+
+pub fn sys_mlock(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    length: usize,
+) -> Result<(), Errno> {
+    // If flags is 0, mlock2() behaves exactly the same as mlock().
+    sys_mlock2(current_task, addr, length, 0)
+}
+
+pub fn sys_mlock2(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    length: usize,
+    flags: u64,
+) -> Result<(), Errno> {
+    const KNOWN_FLAGS: u64 = MLOCK_ONFAULT as u64;
+    if (flags & !KNOWN_FLAGS) != 0 {
+        return error!(EINVAL);
+    }
+    let on_fault = flags & MLOCK_ONFAULT as u64 != 0;
+    current_task.mm()?.mlock(current_task, addr, length, on_fault)
+}
+
+pub fn sys_munlock(
+    current_task: &CurrentTask,
+    addr: UserAddress,
+    length: usize,
+) -> Result<(), Errno> {
+    current_task.mm()?.munlock(current_task, addr, length)
+}
+
+pub fn sys_mlockall(_current_task: &CurrentTask, _flags: u64) -> Result<(), Errno> {
+    track_stub!(TODO("https://fxbug.dev/297292097"), "mlockall()");
+    error!(ENOSYS)
+}
+
+pub fn sys_munlockall(_current_task: &CurrentTask, _flags: u64) -> Result<(), Errno> {
+    track_stub!(TODO("https://fxbug.dev/297292097"), "munlockall()");
+    error!(ENOSYS)
+}
+
+pub fn sys_mincore(
+    _current_task: &CurrentTask,
+    _addr: UserAddress,
+    _length: usize,
+    _out: UserRef<u8>,
+) -> Result<(), Errno> {
+    track_stub!(TODO("https://fxbug.dev/297372240"), "mincore()");
+    error!(ENOSYS)
+}
+
+// Syscalls for arch32 usage
+#[cfg(target_arch = "aarch64")]
+mod arch32 {
+    use crate::mm::PAGE_SIZE;
+    use crate::mm::memory_accessor::MemoryAccessorExt;
+    use crate::mm::syscalls::{UserAddress, sys_mmap};
+    use crate::task::{CurrentTask, RobustListHeadPtr};
+    use crate::vfs::FdNumber;
+    use starnix_uapi::auth::PTRACE_MODE_READ_REALCREDS;
+    use starnix_uapi::errors::Errno;
+    use starnix_uapi::user_address::UserRef;
+    use starnix_uapi::{error, uapi};
+
+    pub fn sys_arch32_set_robust_list(
+        current_task: &CurrentTask,
+        user_head: UserRef<uapi::arch32::robust_list_head>,
+        len: usize,
+    ) -> Result<(), Errno> {
+        if len != std::mem::size_of::<uapi::arch32::robust_list_head>() {
+            return error!(EINVAL);
+        }
+        current_task.write().robust_list_head = RobustListHeadPtr::from_32(user_head);
+        Ok(())
+    }
+
+    pub fn sys_arch32_get_robust_list(
+        current_task: &CurrentTask,
+        tid: starnix_uapi::tid_t,
+        user_head_ptr: UserRef<u32>,
+        user_len_ptr: UserRef<u32>,
+    ) -> Result<(), Errno> {
+        if tid < 0 {
+            return error!(EINVAL);
+        }
+        if user_head_ptr.is_null() || user_len_ptr.is_null() {
+            return error!(EFAULT);
+        }
+        let task = if tid == 0 {
+            current_task.task.clone()
+        } else {
+            let task = current_task.get_task(tid)?;
+            current_task.check_ptrace_access_mode(PTRACE_MODE_READ_REALCREDS, &task)?;
+            task
+        };
+
+        let addr = task.read().robust_list_head.addr().ptr() as u32;
+        current_task.write_object(user_head_ptr, &addr)?;
+        current_task.write_object(
+            user_len_ptr,
+            &(std::mem::size_of::<uapi::arch32::robust_list_head>() as u32),
+        )?;
+        Ok(())
+    }
+
+    pub fn sys_arch32_mmap2(
+        current_task: &mut CurrentTask,
+        addr: UserAddress,
+        length: usize,
+        prot: u32,
+        flags: u32,
+        fd: FdNumber,
+        offset: u64,
+    ) -> Result<UserAddress, Errno> {
+        sys_mmap(current_task, addr, length, prot, flags, fd, offset * *PAGE_SIZE)
+    }
+
+    pub fn sys_arch32_munmap(
+        current_task: &CurrentTask,
+        addr: UserAddress,
+        length: usize,
+    ) -> Result<(), Errno> {
+        if !addr.is_lower_32bit() || length >= (1 << 32) {
+            return error!(EINVAL);
+        }
+        current_task.mm()?.unmap(addr, length)?;
+        Ok(())
+    }
+
+    pub use super::{
+        sys_futex as sys_arch32_futex, sys_madvise as sys_arch32_madvise,
+        sys_membarrier as sys_arch32_membarrier, sys_mincore as sys_arch32_mincore,
+        sys_mlock as sys_arch32_mlock, sys_mlock2 as sys_arch32_mlock2,
+        sys_mlockall as sys_arch32_mlockall, sys_mremap as sys_arch32_mremap,
+        sys_msync as sys_arch32_msync, sys_munlock as sys_arch32_munlock,
+        sys_munlockall as sys_arch32_munlockall,
+        sys_process_mrelease as sys_arch32_process_mrelease,
+        sys_process_vm_readv as sys_arch32_process_vm_readv,
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+pub use arch32::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::memory::MemoryObject;
+    use crate::testing::*;
+    use starnix_uapi::errors::EEXIST;
+    use starnix_uapi::resource_limits::Resource;
+    use starnix_uapi::{MREMAP_FIXED, MREMAP_MAYMOVE, PROT_NONE, PROT_READ};
+
+    #[::fuchsia::test]
+    async fn test_mmap_with_colliding_hint() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+
+            let mapped_address = map_memory(&current_task, UserAddress::default(), page_size);
+            match do_mmap(
+                &current_task,
+                mapped_address,
+                page_size as usize,
+                PROT_READ,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                FdNumber::from_raw(-1),
+                0,
+            ) {
+                Ok(address) => {
+                    assert_ne!(address, mapped_address);
+                }
+                error => {
+                    panic!("mmap with colliding hint failed: {error:?}");
+                }
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mmap_with_fixed_collision() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+
+            let mapped_address = map_memory(&current_task, UserAddress::default(), page_size);
+            match do_mmap(
+                &current_task,
+                mapped_address,
+                page_size as usize,
+                PROT_READ,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                FdNumber::from_raw(-1),
+                0,
+            ) {
+                Ok(address) => {
+                    assert_eq!(address, mapped_address);
+                }
+                error => {
+                    panic!("mmap with fixed collision failed: {error:?}");
+                }
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mmap_with_fixed_noreplace_collision() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+
+            let mapped_address = map_memory(&current_task, UserAddress::default(), page_size);
+            match do_mmap(
+                &current_task,
+                mapped_address,
+                page_size as usize,
+                PROT_READ,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                FdNumber::from_raw(-1),
+                0,
+            ) {
+                Err(errno) => {
+                    assert_eq!(errno, EEXIST);
+                }
+                result => {
+                    panic!("mmap with fixed_noreplace collision failed: {result:?}");
+                }
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mmap_growsdown_requires_private_mapping() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mmap_anonymous = |flags| {
+                do_mmap(
+                    &current_task,
+                    UserAddress::default(),
+                    page_size,
+                    PROT_READ,
+                    flags | MAP_ANONYMOUS,
+                    FdNumber::from_raw(-1),
+                    0,
+                )
+            };
+
+            assert!(mmap_anonymous(MAP_PRIVATE | MAP_GROWSDOWN).is_ok());
+            assert_eq!(mmap_anonymous(MAP_SHARED | MAP_GROWSDOWN), error!(EINVAL));
+            assert_eq!(mmap_anonymous(MAP_SHARED_VALIDATE), error!(EINVAL));
+            assert_eq!(mmap_anonymous(MAP_SHARED_VALIDATE | MAP_GROWSDOWN), error!(EINVAL));
+        })
+        .await;
+    }
+
+    /// It is ok to call munmap with an address that is a multiple of the page size, and
+    /// a non-zero length.
+    #[::fuchsia::test]
+    async fn test_munmap() {
+        spawn_kernel_and_run(async |current_task| {
+            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            assert_eq!(sys_munmap(&current_task, mapped_address, *PAGE_SIZE as usize), Ok(()));
+
+            // Verify that the memory is no longer readable.
+            assert_eq!(current_task.read_memory_to_array::<5>(mapped_address), error!(EFAULT));
+        })
+        .await;
+    }
+
+    /// It is ok to call munmap on an unmapped range.
+    #[::fuchsia::test]
+    async fn test_munmap_not_mapped() {
+        spawn_kernel_and_run(async |current_task| {
+            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            assert_eq!(sys_munmap(&current_task, mapped_address, *PAGE_SIZE as usize), Ok(()));
+            assert_eq!(sys_munmap(&current_task, mapped_address, *PAGE_SIZE as usize), Ok(()));
+        })
+        .await;
+    }
+
+    /// It is an error to call munmap with a length of 0.
+    #[::fuchsia::test]
+    async fn test_munmap_0_length() {
+        spawn_kernel_and_run(async |current_task| {
+            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            assert_eq!(sys_munmap(&current_task, mapped_address, 0), error!(EINVAL));
+        })
+        .await;
+    }
+
+    /// It is an error to call munmap with an address that is not a multiple of the page size.
+    #[::fuchsia::test]
+    async fn test_munmap_not_aligned() {
+        spawn_kernel_and_run(async |current_task| {
+            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            assert_eq!(
+                sys_munmap(&current_task, (mapped_address + 1u64).unwrap(), *PAGE_SIZE as usize),
+                error!(EINVAL)
+            );
+
+            // Verify that the memory is still readable.
+            assert!(current_task.read_memory_to_array::<5>(mapped_address).is_ok());
+        })
+        .await;
+    }
+
+    /// The entire page should be unmapped, not just the range [address, address + length).
+    #[::fuchsia::test]
+    async fn test_munmap_unmap_partial() {
+        spawn_kernel_and_run(async |current_task| {
+            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            assert_eq!(
+                sys_munmap(&current_task, mapped_address, (*PAGE_SIZE as usize) / 2),
+                Ok(())
+            );
+
+            // Verify that memory can't be read in either half of the page.
+            assert_eq!(current_task.read_memory_to_array::<5>(mapped_address), error!(EFAULT));
+            assert_eq!(
+                current_task
+                    .read_memory_to_array::<5>((mapped_address + (*PAGE_SIZE - 2)).unwrap()),
+                error!(EFAULT)
+            );
+        })
+        .await;
+    }
+
+    /// All pages that intersect the munmap range should be unmapped.
+    #[::fuchsia::test]
+    async fn test_munmap_multiple_pages() {
+        spawn_kernel_and_run(async |current_task| {
+            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 2);
+            assert_eq!(
+                sys_munmap(&current_task, mapped_address, (*PAGE_SIZE as usize) + 1),
+                Ok(())
+            );
+
+            // Verify that neither page is readable.
+            assert_eq!(current_task.read_memory_to_array::<5>(mapped_address), error!(EFAULT));
+            assert_eq!(
+                current_task
+                    .read_memory_to_array::<5>((mapped_address + (*PAGE_SIZE + 1u64)).unwrap()),
+                error!(EFAULT)
+            );
+        })
+        .await;
+    }
+
+    /// Only the pages that intersect the munmap range should be unmapped.
+    #[::fuchsia::test]
+    async fn test_munmap_one_of_many_pages() {
+        spawn_kernel_and_run(async |current_task| {
+            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 2);
+            assert_eq!(
+                sys_munmap(&current_task, mapped_address, (*PAGE_SIZE as usize) - 1),
+                Ok(())
+            );
+
+            // Verify that the second page is still readable.
+            assert_eq!(current_task.read_memory_to_array::<5>(mapped_address), error!(EFAULT));
+            assert!(
+                current_task
+                    .read_memory_to_array::<5>((mapped_address + (*PAGE_SIZE + 1u64)).unwrap())
+                    .is_ok()
+            );
+        })
+        .await;
+    }
+
+    /// Unmap the middle page of a mapping.
+    #[::fuchsia::test]
+    async fn test_munmap_middle_page() {
+        spawn_kernel_and_run(async |current_task| {
+            let mapped_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 3);
+            assert_eq!(
+                sys_munmap(
+                    &current_task,
+                    (mapped_address + *PAGE_SIZE).unwrap(),
+                    *PAGE_SIZE as usize
+                ),
+                Ok(())
+            );
+
+            // Verify that the first and third pages are still readable.
+            assert!(current_task.read_memory_to_vec(mapped_address, 5).is_ok());
+            assert_eq!(
+                current_task.read_memory_to_vec((mapped_address + *PAGE_SIZE).unwrap(), 5),
+                error!(EFAULT)
+            );
+            assert!(
+                current_task
+                    .read_memory_to_vec((mapped_address + (*PAGE_SIZE * 2)).unwrap(), 5)
+                    .is_ok()
+            );
+        })
+        .await;
+    }
+
+    /// Unmap a range of pages that includes disjoint mappings.
+    #[::fuchsia::test]
+    async fn test_munmap_many_mappings() {
+        spawn_kernel_and_run(async |current_task| {
+            let mapped_addresses: Vec<_> = std::iter::repeat_with(|| {
+                map_memory(&current_task, UserAddress::default(), *PAGE_SIZE)
+            })
+            .take(3)
+            .collect();
+            let min_address = *mapped_addresses.iter().min().unwrap();
+            let max_address = *mapped_addresses.iter().max().unwrap();
+            let unmap_length = (max_address - min_address) + *PAGE_SIZE as usize;
+
+            assert_eq!(sys_munmap(&current_task, min_address, unmap_length), Ok(()));
+
+            // Verify that none of the mapped pages are readable.
+            for mapped_address in mapped_addresses {
+                assert_eq!(current_task.read_memory_to_vec(mapped_address, 5), error!(EFAULT));
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_msync_validates_address_range() {
+        spawn_kernel_and_run(async |current_task| {
+            // Map 3 pages and test that ranges covering these pages return no error.
+            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 3);
+            assert_eq!(sys_msync(&current_task, addr, *PAGE_SIZE as usize * 3, 0), Ok(()));
+            assert_eq!(sys_msync(&current_task, addr, *PAGE_SIZE as usize * 2, 0), Ok(()));
+            assert_eq!(
+                sys_msync(&current_task, (addr + *PAGE_SIZE).unwrap(), *PAGE_SIZE as usize * 2, 0),
+                Ok(())
+            );
+
+            // Unmap the middle page and test that ranges covering that page return ENOMEM.
+            sys_munmap(&current_task, (addr + *PAGE_SIZE).unwrap(), *PAGE_SIZE as usize)
+                .expect("unmap middle");
+            assert_eq!(sys_msync(&current_task, addr, *PAGE_SIZE as usize, 0), Ok(()));
+            assert_eq!(
+                sys_msync(&current_task, addr, *PAGE_SIZE as usize * 3, starnix_uapi::MS_SYNC),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                sys_msync(&current_task, addr, *PAGE_SIZE as usize * 2, starnix_uapi::MS_SYNC),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                sys_msync(
+                    &current_task,
+                    (addr + *PAGE_SIZE).unwrap(),
+                    *PAGE_SIZE as usize * 2,
+                    starnix_uapi::MS_SYNC
+                ),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                sys_msync(
+                    &current_task,
+                    (addr + (*PAGE_SIZE * 2)).unwrap(),
+                    *PAGE_SIZE as usize,
+                    0
+                ),
+                Ok(())
+            );
+
+            // Map the middle page back and test that ranges covering the three pages
+            // (spanning multiple ranges) return no error.
+            assert_eq!(
+                map_memory(&current_task, (addr + *PAGE_SIZE).unwrap(), *PAGE_SIZE),
+                (addr + *PAGE_SIZE).unwrap()
+            );
+            assert_eq!(sys_msync(&current_task, addr, *PAGE_SIZE as usize * 3, 0), Ok(()));
+            assert_eq!(sys_msync(&current_task, addr, *PAGE_SIZE as usize * 2, 0), Ok(()));
+            assert_eq!(
+                sys_msync(&current_task, (addr + *PAGE_SIZE).unwrap(), *PAGE_SIZE as usize * 2, 0),
+                Ok(())
+            );
+        })
+        .await;
+    }
+
+    /// Shrinks an entire range.
+    #[::fuchsia::test]
+    async fn test_mremap_shrink_whole_range_from_end() {
+        spawn_kernel_and_run(async |current_task| {
+            // Map 2 pages.
+            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 2);
+            fill_page(&current_task, addr, 'a');
+            fill_page(&current_task, (addr + *PAGE_SIZE).unwrap(), 'b');
+
+            // Shrink the mapping from 2 to 1 pages.
+            assert_eq!(
+                remap_memory(
+                    &current_task,
+                    addr,
+                    *PAGE_SIZE * 2,
+                    *PAGE_SIZE,
+                    0,
+                    UserAddress::default()
+                ),
+                Ok(addr)
+            );
+
+            check_page_eq(&current_task, addr, 'a');
+            check_unmapped(&current_task, (addr + *PAGE_SIZE).unwrap());
+        })
+        .await;
+    }
+
+    /// Shrinks part of a range, introducing a hole in the middle.
+    #[::fuchsia::test]
+    async fn test_mremap_shrink_partial_range() {
+        spawn_kernel_and_run(async |current_task| {
+            // Map 3 pages.
+            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 3);
+            fill_page(&current_task, addr, 'a');
+            fill_page(&current_task, (addr + *PAGE_SIZE).unwrap(), 'b');
+            fill_page(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+
+            // Shrink the first 2 pages down to 1, creating a hole.
+            assert_eq!(
+                remap_memory(
+                    &current_task,
+                    addr,
+                    *PAGE_SIZE * 2,
+                    *PAGE_SIZE,
+                    0,
+                    UserAddress::default()
+                ),
+                Ok(addr)
+            );
+
+            check_page_eq(&current_task, addr, 'a');
+            check_unmapped(&current_task, (addr + *PAGE_SIZE).unwrap());
+            check_page_eq(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+        })
+        .await;
+    }
+
+    /// Shrinking doesn't care if the range specified spans multiple mappings.
+    #[::fuchsia::test]
+    async fn test_mremap_shrink_across_ranges() {
+        spawn_kernel_and_run(async |current_task| {
+            // Map 3 pages, unmap the middle, then map the middle again. This will leave us with
+            // 3 contiguous mappings.
+            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 3);
+            assert_eq!(
+                sys_munmap(&current_task, (addr + *PAGE_SIZE).unwrap(), *PAGE_SIZE as usize),
+                Ok(())
+            );
+            assert_eq!(
+                map_memory(&current_task, (addr + *PAGE_SIZE).unwrap(), *PAGE_SIZE),
+                (addr + *PAGE_SIZE).unwrap()
+            );
+
+            fill_page(&current_task, addr, 'a');
+            fill_page(&current_task, (addr + *PAGE_SIZE).unwrap(), 'b');
+            fill_page(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+
+            // Remap over all three mappings, shrinking to 1 page.
+            assert_eq!(
+                remap_memory(
+                    &current_task,
+                    addr,
+                    *PAGE_SIZE * 3,
+                    *PAGE_SIZE,
+                    0,
+                    UserAddress::default()
+                ),
+                Ok(addr)
+            );
+
+            check_page_eq(&current_task, addr, 'a');
+            check_unmapped(&current_task, (addr + *PAGE_SIZE).unwrap());
+            check_unmapped(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap());
+        })
+        .await;
+    }
+
+    /// Grows a mapping in-place.
+    #[::fuchsia::test]
+    async fn test_mremap_grow_in_place() {
+        spawn_kernel_and_run(async |current_task| {
+            // Map 3 pages, unmap the middle, leaving a hole.
+            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 3);
+            fill_page(&current_task, addr, 'a');
+            fill_page(&current_task, (addr + *PAGE_SIZE).unwrap(), 'b');
+            fill_page(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+            assert_eq!(
+                sys_munmap(&current_task, (addr + *PAGE_SIZE).unwrap(), *PAGE_SIZE as usize),
+                Ok(())
+            );
+
+            // Grow the first page in-place into the middle.
+            assert_eq!(
+                remap_memory(
+                    &current_task,
+                    addr,
+                    *PAGE_SIZE,
+                    *PAGE_SIZE * 2,
+                    0,
+                    UserAddress::default()
+                ),
+                Ok(addr)
+            );
+
+            check_page_eq(&current_task, addr, 'a');
+
+            // The middle page should be new, and not just pointing to the original middle page filled
+            // with 'b'.
+            check_page_ne(&current_task, (addr + *PAGE_SIZE).unwrap(), 'b');
+
+            check_page_eq(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+        })
+        .await;
+    }
+
+    /// Tries to grow a set of pages that cannot fit, and forces a move.
+    #[::fuchsia::test]
+    async fn test_mremap_grow_maymove() {
+        spawn_kernel_and_run(async |current_task| {
+            // Map 3 pages.
+            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 3);
+            fill_page(&current_task, addr, 'a');
+            fill_page(&current_task, (addr + *PAGE_SIZE).unwrap(), 'b');
+            fill_page(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+
+            // Grow the first two pages by 1, forcing a move.
+            let new_addr = remap_memory(
+                &current_task,
+                addr,
+                *PAGE_SIZE * 2,
+                *PAGE_SIZE * 3,
+                MREMAP_MAYMOVE,
+                UserAddress::default(),
+            )
+            .expect("failed to mremap");
+
+            assert_ne!(new_addr, addr, "mremap did not move the mapping");
+
+            // The first two pages should have been moved.
+            check_unmapped(&current_task, addr);
+            check_unmapped(&current_task, (addr + *PAGE_SIZE).unwrap());
+
+            // The third page should still be present.
+            check_page_eq(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+
+            // The moved pages should have the same contents.
+            check_page_eq(&current_task, new_addr, 'a');
+            check_page_eq(&current_task, (new_addr + *PAGE_SIZE).unwrap(), 'b');
+
+            // The newly grown page should not be the same as the original third page.
+            check_page_ne(&current_task, (new_addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+        })
+        .await;
+    }
+
+    /// Shrinks a set of pages and move them to a fixed location.
+    #[::fuchsia::test]
+    async fn test_mremap_shrink_fixed() {
+        spawn_kernel_and_run(async |current_task| {
+            // Map 2 pages which will act as the destination.
+            let dst_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 2);
+            fill_page(&current_task, dst_addr, 'y');
+            fill_page(&current_task, (dst_addr + *PAGE_SIZE).unwrap(), 'z');
+
+            // Map 3 pages.
+            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 3);
+            fill_page(&current_task, addr, 'a');
+            fill_page(&current_task, (addr + *PAGE_SIZE).unwrap(), 'b');
+            fill_page(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+
+            // Shrink the first two pages and move them to overwrite the mappings at `dst_addr`.
+            let new_addr = remap_memory(
+                &current_task,
+                addr,
+                *PAGE_SIZE * 2,
+                *PAGE_SIZE,
+                MREMAP_MAYMOVE | MREMAP_FIXED,
+                dst_addr,
+            )
+            .expect("failed to mremap");
+
+            assert_eq!(new_addr, dst_addr, "mremap did not move the mapping");
+
+            // The first two pages should have been moved.
+            check_unmapped(&current_task, addr);
+            check_unmapped(&current_task, (addr + *PAGE_SIZE).unwrap());
+
+            // The third page should still be present.
+            check_page_eq(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+
+            // The first moved page should have the same contents.
+            check_page_eq(&current_task, new_addr, 'a');
+
+            // The second page should be part of the original dst mapping.
+            check_page_eq(&current_task, (new_addr + *PAGE_SIZE).unwrap(), 'z');
+        })
+        .await;
+    }
+
+    /// Clobbers the middle of an existing mapping with mremap to a fixed location.
+    #[::fuchsia::test]
+    async fn test_mremap_clobber_memory_mapping() {
+        spawn_kernel_and_run(async |current_task| {
+            let dst_memory = MemoryObject::from(zx::Vmo::create(2 * *PAGE_SIZE).unwrap());
+            dst_memory.write(&['x' as u8].repeat(*PAGE_SIZE as usize), 0).unwrap();
+            dst_memory.write(&['y' as u8].repeat(*PAGE_SIZE as usize), *PAGE_SIZE).unwrap();
+
+            let dst_addr = current_task
+                .mm()
+                .unwrap()
+                .map_memory(
+                    DesiredAddress::Any,
+                    dst_memory.into(),
+                    0,
+                    2 * (*PAGE_SIZE as usize),
+                    ProtectionFlags::READ,
+                    MappingOptions::empty(),
+                    MappingName::None,
+                )
+                .unwrap();
+
+            // Map 3 pages.
+            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE * 3);
+            fill_page(&current_task, addr, 'a');
+            fill_page(&current_task, (addr + *PAGE_SIZE).unwrap(), 'b');
+            fill_page(&current_task, (addr + (*PAGE_SIZE * 2)).unwrap(), 'c');
+
+            // Overwrite the second page of the mapping with the second page of the anonymous mapping.
+            let remapped_addr = sys_mremap(
+                &*current_task,
+                (addr + *PAGE_SIZE).unwrap(),
+                *PAGE_SIZE as usize,
+                *PAGE_SIZE as usize,
+                MREMAP_FIXED | MREMAP_MAYMOVE,
+                (dst_addr + *PAGE_SIZE).unwrap(),
+            )
+            .unwrap();
+
+            assert_eq!(remapped_addr, (dst_addr + *PAGE_SIZE).unwrap());
+
+            check_page_eq(&current_task, addr, 'a');
+            check_unmapped(&current_task, (addr + *PAGE_SIZE).unwrap());
+            check_page_eq(&current_task, (addr + (2 * *PAGE_SIZE)).unwrap(), 'c');
+
+            check_page_eq(&current_task, dst_addr, 'x');
+            check_page_eq(&current_task, (dst_addr + *PAGE_SIZE).unwrap(), 'b');
+        })
+        .await;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[::fuchsia::test]
+    async fn test_map_32_bit() {
+        use starnix_uapi::PROT_WRITE;
+
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+
+            for _i in 0..256 {
+                match do_mmap(
+                    &current_task,
+                    UserAddress::from(0),
+                    page_size as usize,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+                    FdNumber::from_raw(-1),
+                    0,
+                ) {
+                    Ok(address) => {
+                        let memory_end = address.ptr() + page_size as usize;
+                        assert!(memory_end <= 0x80000000);
+                    }
+                    error => {
+                        panic!("mmap with MAP_32BIT failed: {error:?}");
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_process_vm_writev_pins_memory_manager() {
+        use crate::mm::MemoryAccessor;
+        use crate::vfs::buffers::{OutputBuffer, UserBuffersInputBuffer, UserBuffersOutputBuffer};
+        use starnix_types::user_buffer::UserBuffer;
+
+        spawn_kernel_and_run(async |current_task| {
+            let target_task = create_task(current_task.kernel(), "target");
+            let page_size = *PAGE_SIZE;
+            let local_buf = map_memory(&current_task, UserAddress::default(), page_size);
+            let target_buf = map_memory(&target_task, UserAddress::default(), page_size);
+
+            let pattern = [0x42u8; 16];
+            current_task.write_memory(local_buf, &pattern).expect("write local");
+
+            let local_iov = UserBuffer { address: local_buf, length: pattern.len() };
+            let remote_iov = UserBuffer { address: target_buf, length: pattern.len() };
+
+            let mm1 = target_task.mm().unwrap();
+
+            // Construct an output buffer pinned to target_task's initial MemoryManager (mm1).
+            let mut output_buffer =
+                UserBuffersOutputBuffer::syscall_new(&mm1, smallvec::smallvec![remote_iov])
+                    .unwrap();
+
+            // Simulate an execve in target_task: swap target_task's MemoryManager to mm2.
+            let other_task = create_task(current_task.kernel(), "other");
+            let mm2 = other_task.mm().unwrap();
+            target_task.running_state().mm.update(Some(mm2.clone()));
+
+            // Write through the pre-constructed output_buffer.
+            let mut input_buffer =
+                UserBuffersInputBuffer::unified_new(&current_task, smallvec::smallvec![local_iov])
+                    .unwrap();
+            assert_eq!(output_buffer.write_buffer(&mut input_buffer), Ok(pattern.len()));
+
+            // The write affected mm1, NOT mm2 (target_buf is unmapped in mm2).
+            assert_eq!(mm1.read_memory_to_array::<16>(target_buf).unwrap(), pattern);
+            assert_eq!(mm2.read_memory_to_array::<16>(target_buf), error!(EFAULT));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_process_vm_readv_pins_memory_manager() {
+        use crate::mm::MemoryAccessor;
+        use crate::vfs::buffers::{OutputBuffer, UserBuffersInputBuffer, UserBuffersOutputBuffer};
+        use starnix_types::user_buffer::UserBuffer;
+
+        spawn_kernel_and_run(async |current_task| {
+            let target_task = create_task(current_task.kernel(), "target");
+            let page_size = *PAGE_SIZE;
+            let local_buf = map_memory(&current_task, UserAddress::default(), page_size);
+            let target_buf = map_memory(&target_task, UserAddress::default(), page_size);
+
+            let mm1 = target_task.mm().unwrap();
+            let pattern = [0x5au8; 16];
+            mm1.write_memory(target_buf, &pattern).expect("write target");
+
+            let local_iov = UserBuffer { address: local_buf, length: pattern.len() };
+            let remote_iov = UserBuffer { address: target_buf, length: pattern.len() };
+
+            // Construct an input buffer pinned to target_task's initial MemoryManager (mm1).
+            let mut input_buffer =
+                UserBuffersInputBuffer::syscall_new(&mm1, smallvec::smallvec![remote_iov]).unwrap();
+
+            // Simulate an execve in target_task: swap target_task's MemoryManager to mm2.
+            let other_task = create_task(current_task.kernel(), "other");
+            let mm2 = other_task.mm().unwrap();
+            target_task.running_state().mm.update(Some(mm2.clone()));
+
+            // Reading through the pre-constructed input_buffer reads from mm1, NOT mm2.
+            let mut output_buffer =
+                UserBuffersOutputBuffer::unified_new(&current_task, smallvec::smallvec![local_iov])
+                    .unwrap();
+            assert_eq!(output_buffer.write_buffer(&mut input_buffer), Ok(pattern.len()));
+            assert_eq!(current_task.read_memory_to_array::<16>(local_buf).unwrap(), pattern);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_process_vm_no_mm_returns_esrch() {
+        use starnix_types::user_buffer::UserBuffer;
+
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let local_buf = map_memory(&current_task, UserAddress::default(), page_size);
+            let iov_addr = map_memory(&current_task, UserAddress::default(), page_size);
+            let iov = UserBuffer { address: local_buf, length: 16 };
+            current_task.write_object(UserRef::new(iov_addr), &iov).expect("write iov");
+
+            let system_task =
+                current_task.kernel().kthreads.system_thread_group().leader.get_task().unwrap();
+            assert!(current_task.get_task(system_task.get_tid()).is_ok());
+            assert_eq!(system_task.mm().map(drop), error!(EINVAL));
+
+            let iov_ptr = IOVecPtr::new(&*current_task, iov_addr);
+            assert_eq!(
+                sys_process_vm_readv(
+                    &current_task,
+                    system_task.get_tid(),
+                    iov_ptr,
+                    1.into(),
+                    iov_ptr,
+                    1.into(),
+                    0,
+                ),
+                error!(ESRCH)
+            );
+            assert_eq!(
+                sys_process_vm_writev(
+                    &current_task,
+                    system_task.get_tid(),
+                    iov_ptr,
+                    1.into(),
+                    iov_ptr,
+                    1.into(),
+                    0,
+                ),
+                error!(ESRCH)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mmap_rlimit_as() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mmap_anonymous = |addr: UserAddress, length: usize, prot: u32, flags: u32| {
+                do_mmap(
+                    &current_task,
+                    addr,
+                    length,
+                    prot,
+                    MAP_PRIVATE | MAP_ANONYMOUS | flags,
+                    FdNumber::from_raw(-1),
+                    0,
+                )
+            };
+            let any_address = UserAddress::default();
+
+            // There is no limit by default.
+            assert_eq!(
+                current_task.thread_group().get_rlimit(Resource::AS),
+                uapi::RLIM_INFINITY as u64
+            );
+            assert!(mmap_anonymous(any_address, 64 * page_size, PROT_READ, 0).is_ok());
+
+            // Without a limit, mmap() doesn't lock the memory manager state to read the usage, so
+            // a call that fails after the RLIMIT_AS check doesn't lock it at all. When it did, this
+            // deadlocked (or tripped lockdep). `PROT_NONE` avoids the thread group lock that
+            // `PROT_READ` takes for `READ_IMPLIES_EXEC`.
+            {
+                let _state = current_task.mm().unwrap().state.write();
+                let unaligned_address = UserAddress::from((page_size + 1) as u64);
+                assert_eq!(
+                    mmap_anonymous(unaligned_address, page_size, PROT_NONE, MAP_FIXED),
+                    error!(EINVAL)
+                );
+            }
+
+            // With a limit, mappings that would make the address space exceed it fail.
+            let usage = current_task.mm().unwrap().get_total_usage();
+            current_task.thread_group().limits.lock().set(
+                Resource::AS,
+                uapi::rlimit {
+                    rlim_cur: (usage + 2 * page_size) as u64,
+                    rlim_max: uapi::RLIM_INFINITY as u64,
+                },
+            );
+            assert!(mmap_anonymous(any_address, page_size, PROT_READ, 0).is_ok());
+            assert_eq!(mmap_anonymous(any_address, 2 * page_size, PROT_READ, 0), error!(ENOMEM));
+            assert!(mmap_anonymous(any_address, page_size, PROT_READ, 0).is_ok());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_membarrier_private_expedited_registration() {
+        spawn_kernel_and_run(async |current_task| {
+            let membarrier = |task: &CurrentTask, cmd| sys_membarrier(task, cmd, 0, 0);
+            let memory = uapi::membarrier_cmd_MEMBARRIER_CMD_PRIVATE_EXPEDITED;
+            let sync_core = uapi::membarrier_cmd_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE;
+            let register_memory = uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
+            let register_sync_core =
+                uapi::membarrier_cmd_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+
+            // Private expedited barriers need a registration of the address space.
+            assert_eq!(membarrier(&current_task, memory), error!(EPERM));
+            assert_eq!(membarrier(&current_task, sync_core), error!(EPERM));
+
+            // Each kind of barrier has its own registration.
+            assert_eq!(membarrier(&current_task, register_memory), Ok(0));
+            assert_eq!(membarrier(&current_task, memory), Ok(0));
+            assert_eq!(membarrier(&current_task, sync_core), error!(EPERM));
+
+            // A forked address space inherits the registrations, but does not share them.
+            let child = current_task.clone_task_for_test(0, None);
+            assert_eq!(membarrier(&child, memory), Ok(0));
+            assert_eq!(membarrier(&child, sync_core), error!(EPERM));
+            assert_eq!(membarrier(&child, register_sync_core), Ok(0));
+            assert_eq!(membarrier(&child, sync_core), Ok(0));
+            assert_eq!(membarrier(&current_task, sync_core), error!(EPERM));
+
+            // A thread sharing the address space shares its registrations.
+            let thread = current_task.clone_task_for_test(
+                (starnix_uapi::CLONE_VM | starnix_uapi::CLONE_THREAD | starnix_uapi::CLONE_SIGHAND)
+                    as u64,
+                None,
+            );
+            assert_eq!(membarrier(&thread, register_sync_core), Ok(0));
+            assert_eq!(membarrier(&current_task, sync_core), Ok(0));
+        })
+        .await;
+    }
+}

@@ -1,0 +1,101 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/persistence.core_shard.cml",
+        "meta/virtualization.core_shard.cml",
+        "meta/common.shard.cml",
+        "meta/socket-proxy-enabled.shard.cml",
+        "meta/socket-proxy-disabled.shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+exports_files(
+    [
+        "meta/isolated-network.shard.cml",
+        "meta/isolated-network-offers.shard.cml",
+    ],
+    visibility = ["//src/sys/pkg/testing/mock-omaha-server-fuchsia:__pkg__"],
+)
+
+cml_shard(
+    name = "meta/test-collection.shard",
+    includes = ["//sdk/lib/syslog:offer.shard"],
+    shard = "meta/test-collection.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+# This is a single definition for the optimization configuration of crates used
+# by networking components that are performance sensitive.
+#
+# This roughly follows the same shape as
+# src/connectivity/network/netstack3:netstack3_configs, but we intentionally
+# define it as a separate target for split evolution if necessary.
+# LINT.IfChange(performance_critical_rust_crate)
+build_flags(
+    name = "performance_critical_rust_crate",
+    rustflags = select({
+        "@platforms//os:fuchsia": ["-Copt-level=3"],
+        "//conditions:default": [],
+    }) if is_release else [],
+    visibility = [
+        "//src/connectivity/lib:__subpackages__",
+        "//src/lib/network/packet:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:performance_critical_rust_crate)
+
+# Network target-side tests defined in Bazel. These are exported to `fx test`
+# and infra builders through `:bazel_tests` in BUILD.gn.
+test_suite(
+    name = "target_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//src/connectivity/network/dhcpv4/client/bindings:tests",
+        "//src/connectivity/network/dhcpv4/client/core:tests",
+        "//src/connectivity/network/dhcpv4/lib:tests",
+        "//src/connectivity/network/dhcpv4/server:tests",
+        "//src/connectivity/network/dhcpv6/core:dhcpv6-test",
+        "//src/connectivity/network/drivers:target_tests",
+        "//src/connectivity/network/lib:tests",
+        "//src/connectivity/network/mdns/util:tests",
+        "//src/connectivity/network/net-cli:tests",
+        "//src/connectivity/network/netlink:tests",
+        "//src/connectivity/network/netlink/tests",
+        "//src/connectivity/network/netstack3:target_tests",
+        "//src/connectivity/network/testing/netemul/configurable-netstack:tests",
+        "//src/connectivity/network/testing/netemul/configurable-netstack/tests",
+        "//src/connectivity/network/testing/netemul/network-context:tests",
+        "//src/connectivity/network/testing/netemul/service:tests",
+        "//src/connectivity/network/testing/netemul/sync-manager:tests",
+        "//src/connectivity/network/tests",
+        "//src/connectivity/network/tests/benchmarks/socket-tun:tests",
+        "//src/connectivity/network/tests/connect:tests",
+        "//src/connectivity/network/tun/network-tun:tests",
+    ],
+)
+
+# Network host-side tests defined in Bazel. These are exported to `fx test` and
+# infra builders through `:bazel_tests` in BUILD.gn.
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        "//src/connectivity/network/dhcpv6/core:core_host_test",
+        "//src/connectivity/network/lib:host_tests",
+        "//src/connectivity/network/net-cli:host_tests",
+        "//src/connectivity/network/netstack3:host_tests",
+        "//src/connectivity/network/testing/conformance/expect:expect_test",
+        "//src/connectivity/network/testing/conformance/expectation:expectation_test",
+    ],
+)

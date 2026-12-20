@@ -1,0 +1,73 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("storage") {
+  deps = [
+    "ext4",
+    "lib",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":bazel_tests",
+    "benchmarks:tests",
+    "blackout:tests",
+    "blobfs:tests",
+    "conformance:tests",
+    "crypt:tests",
+    "erofs:tests",
+    "ext4:tests",
+    "f2fs:tests",
+    "f2fs_reader:tests",
+    "factory:tests",
+    "fshost:tests",
+    "fuchsia-fatfs:tests",
+    "fuzzers:tests",
+    "fvm:tests",
+    "fxfs:tests",
+    "fxfs/trace:fxfs-trace-tests-package",
+    "gpt:tests",
+    "host_fs_test:tests",
+    "lib:tests",
+    "lib/units:storage-units-tests",
+    "memfs:tests",
+    "minfs:tests",
+    "stress-tests",
+    "stressor:tests",
+    "tools:tests",
+    "type-fprint:tests",
+    "volume_image:tests",
+  ]
+}
+
+# a set of storage tools useful for development and debugging
+group("tools") {
+  deps = [
+    "factory/export_ffs:export-ffs",
+    "tools",
+  ]
+}
+
+group("host_tools") {
+  deps = [
+    "fxfs/tools($host_toolchain)",
+    "volume_image/ftl:ftl-volume-extractor-host($host_toolchain)",
+    "volume_image/ftl:nandoob-converter-host($host_toolchain)",
+  ]
+}
+
+bazel_test_suite("bazel_tests") {
+  host_tests = [ "//src/storage:host_tests" ]
+  target_tests = [ "//src/storage:target_tests" ]
+}
+
+# Storage Bazel tests that require Fxfs (cannot run on minfs).
+# Included in //bundles/buildbot/target_tests.gni (fxfs_required_target_tests).
+bazel_test_suite("bazel_fxfs_required_tests") {
+  target_tests = [ "//src/storage:fxfs_required_target_tests" ]
+}

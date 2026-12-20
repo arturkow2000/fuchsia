@@ -1,0 +1,16 @@
+[
+    {
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.other.Service\""
+        },
+        "expected": "abort",
+        "name": "Wrong protocol"
+    },
+    {
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.tpmimpl.Service\""
+        },
+        "expected": "match",
+        "name": "Match"
+    }
+]

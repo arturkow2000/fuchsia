@@ -1,0 +1,550 @@
+# Copyright 2016 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//src/graphics/lib/magma/gnbuild/magma.gni")
+
+config("platform_include_config") {
+  configs = [ "../../..:src_config" ]
+}
+
+config("tracing") {
+  if (magma_enable_tracing) {
+    defines = [
+      "MAGMA_ENABLE_TRACING",
+      "MAGMA_ENABLE_TRACE_VTHREAD",
+    ]
+  }
+}
+
+source_set("buffer_header") {
+  public_configs = [ ":platform_include_config" ]
+  public_deps = [
+    ":handle",
+    ":object",
+    "//sdk/lib/magma_client:magma_headers",
+    "//src/graphics/magma/lib/magma/util:macros",
+    "//src/graphics/magma/lib/magma/util:status",
+  ]
+  if (is_fuchsia) {
+    public_deps += [ "//zircon/system/ulib/zx" ]
+  }
+  sources = [ "platform_buffer.h" ]
+}
+
+source_set("buffer") {
+  public_configs = [ ":platform_include_config" ]
+
+  public_deps = [
+    ":buffer_header",
+    "//src/graphics/magma/lib/magma/util:macros",
+  ]
+
+  if (is_fuchsia) {
+    deps = [ "zircon:buffer" ]
+  } else {
+    deps = [ "linux:buffer" ]
+  }
+}
+
+source_set("bus_mapper_header") {
+  public_configs = [ ":platform_include_config" ]
+
+  public_deps = [
+    ":buffer_header",
+    ":handle",
+  ]
+
+  sources = [ "platform_bus_mapper.h" ]
+}
+
+source_set("bus_mapper") {
+  public_configs = [ ":platform_include_config" ]
+
+  public_deps = [
+    ":buffer",
+    ":bus_mapper_header",
+    ":handle",
+    "//src/graphics/magma/lib/magma/util:macros",
+  ]
+
+  if (is_fuchsia) {
+    deps = [ "zircon:bus_mapper" ]
+  } else {
+    deps = [ "linux:bus_mapper" ]
+  }
+}
+
+source_set("iommu_header") {
+  public_configs = [ ":platform_include_config" ]
+
+  public_deps = [
+    ":bus_mapper",
+    "//src/graphics/magma/lib/magma/util:macros",
+  ]
+
+  sources = [ "platform_iommu.h" ]
+}
+
+source_set("iommu") {
+  public_deps = [ ":iommu_header" ]
+
+  if (is_fuchsia) {
+    deps = [ "zircon:iommu" ]
+  }
+}
+
+source_set("mmio_header") {
+  public_configs = [ ":platform_include_config" ]
+
+  public_deps = [
+    "//src/graphics/magma/lib/magma/util:macros",
+    "//zircon/system/ulib/mmio-ptr",
+  ]
+
+  sources = [ "platform_mmio.h" ]
+}
+
+source_set("logger_for_dfv2") {
+  public_deps = [ ":logger_header" ]
+  if (is_fuchsia) {
+    deps = [ "zircon:logger_for_dfv2" ]
+  } else {
+    deps = [ ":logger" ]
+  }
+}
+
+source_set("device_header") {
+  public_configs = [ ":platform_include_config" ]
+
+  public_deps = [
+    ":buffer_header",
+    ":handle_header",
+    ":interrupt_header",
+    ":mmio_header",
+    "//src/graphics/magma/lib/magma/util:macros",
+    "//src/graphics/magma/lib/magma/util:status",
+  ]
+
+  sources = [
+    "platform_device.h",
+    "platform_pci_device.h",
+  ]
+}
+
+source_set("device_dfv2") {
+  public_deps = [
+    ":buffer",
+    ":device_header",
+    ":handle",
+  ]
+
+  if (is_fuchsia) {
+    deps = [ "zircon:device_dfv2" ]
+  }
+}
+
+source_set("connection_client_header") {
+  public_configs = [ ":platform_include_config" ]
+
+  sources = [ "platform_connection_client.h" ]
+
+  public_deps = [
+    ":buffer",
+    ":object",
+    ":thread",
+    "//sdk/lib/magma_client:magma_headers",
+    "//src/graphics/magma/lib/magma/util:macros",
+    "//src/graphics/magma/lib/magma/util:status",
+  ]
+}
+
+source_set("connection_client") {
+  public_deps = [ ":connection_client_header" ]
+
+  if (is_fuchsia) {
+    deps = [ "zircon:connection_client" ]
+  }
+}
+
+source_set("device_client_header") {
+  public_configs = [ ":platform_include_config" ]
+
+  public_deps = [ ":connection_client_header" ]
+
+  sources = [ "platform_device_client.h" ]
+}
+
+source_set("device_client") {
+  public_deps = [ ":device_client_header" ]
+
+  if (is_fuchsia) {
+    deps = [ "zircon:device_client" ]
+  }
+}
+
+# Just redirect users to the header; implementation varies for
+# client drivers vs system drivers.
+group("logger") {
+  public_deps = [ ":logger_header" ]
+}
+
+source_set("logger_for_system_drivers") {
+  public_deps = [ ":logger_header" ]
+  if (is_fuchsia) {
+    deps = [ "zircon:logger_for_system_drivers" ]
+  } else {
+    deps = [ ":logger" ]
+  }
+}
+
+source_set("semaphore") {
+  public_configs = [ ":platform_include_config" ]
+
+  public_deps = [ ":semaphore_header" ]
+
+  if (is_fuchsia) {
+    deps = [ "//src/graphics/magma/lib/magma/platform/zircon:semaphore" ]
+  }
+}
+
+source_set("trace_header") {
+  public_configs = [
+    ":platform_include_config",
+    ":tracing",
+  ]
+
+  sources = [ "platform_trace.h" ]
+
+  if (is_fuchsia) {
+    if (magma_enable_tracing) {
+      public_deps = [
+        # Magma can be built either shared or static, so we include the header
+        # only version so we can later select the library implementation
+        "//zircon/system/ulib/trace:trace-headersonly",
+        "//zircon/system/ulib/trace-vthread:trace-vthread-headersonly",
+      ]
+    }
+  }
+}
+
+source_set("trace") {
+  public_deps = [ ":trace_header" ]
+
+  if (magma_enable_tracing) {
+    if (is_fuchsia) {
+      deps = [ "zircon:trace" ]
+    }
+  } else {
+    sources = [ "platform_trace_stubs.cc" ]
+  }
+}
+
+source_set("trace_provider_header") {
+  public_configs = [
+    ":platform_include_config",
+    ":tracing",
+  ]
+
+  sources = [ "platform_trace_provider.h" ]
+
+  public_deps = [ ":trace" ]
+}
+
+source_set("trace_provider") {
+  public_deps = [ ":trace_provider_header" ]
+
+  if (magma_enable_tracing) {
+    if (is_fuchsia) {
+      deps = [ "zircon:trace_provider" ]
+    }
+  } else {
+    sources = [ "platform_trace_provider_stubs.cc" ]
+  }
+}
+
+source_set("trace_provider_with_fdio_header") {
+  public_configs = [
+    ":platform_include_config",
+    ":tracing",
+  ]
+
+  sources = [ "platform_trace_provider_with_fdio.h" ]
+
+  public_deps = [
+    ":trace",
+    ":trace_provider",
+  ]
+}
+
+source_set("trace_provider_with_fdio") {
+  public_deps = [ ":trace_provider_with_fdio_header" ]
+
+  if (magma_enable_tracing) {
+    if (is_fuchsia) {
+      deps = [ "zircon:trace_provider_with_fdio" ]
+    }
+  } else {
+    sources = [ "platform_trace_provider_with_fdio_stubs.cc" ]
+  }
+}
+
+source_set("sysmem_connection_header") {
+  public_configs = [ "//src/graphics/lib/magma:magma_src_include_config" ]
+
+  sources = [ "platform_sysmem_connection.h" ]
+
+  public_deps = [
+    ":buffer",
+    "//sdk/lib/magma_client:magma_headers",
+    "//src/graphics/magma/lib/magma/util:macros",
+    "//src/graphics/magma/lib/magma/util:status",
+  ]
+}
+
+source_set("sysmem_connection") {
+  public_deps = [ ":sysmem_connection_header" ]
+
+  deps = [ "zircon:sysmem_connection" ]
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+_COMMON_DEPS = []
+if (is_fuchsia) {
+  _COMMON_DEPS += [ "//zircon/system/ulib/zx" ]
+}
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "_COMMON_DEPS" ])
+
+static_library("handle_header") {
+  public = [ "platform_handle.h" ]
+  public_configs = [ ":platform_include_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/magma/lib/magma/platform/zircon:*",
+  ]
+  public_deps = [ ":port_header" ] + _COMMON_DEPS
+}
+
+source_set("handle") {
+  if (is_fuchsia) {
+    deps = [ "//src/graphics/magma/lib/magma/platform/zircon:handle" ]
+  } else {
+    deps = []
+  }
+  visibility = [
+    ":*",
+    "//src/graphics/lib/magma/src/libmagma:*",
+    "//src/graphics/magma/lib/magma/test_util:*",
+    "//src/graphics/magma/tests/unit_tests:*",
+  ]
+  public_deps = [
+    ":handle_header",
+    ":port",
+  ]
+}
+
+static_library("interrupt_header") {
+  public = [ "platform_interrupt.h" ]
+  public_configs = [ ":platform_include_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/msd-arm-mali/src:*",
+    "//src/graphics/magma/lib/magma/platform/zircon:*",
+  ]
+  public_deps = [ "//src/graphics/magma/lib/magma/util:macros" ]
+}
+
+static_library("thread_header") {
+  public = [ "platform_thread.h" ]
+  public_configs = [ ":platform_include_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/magma/lib/magma/platform/zircon:*",
+    "//vendor/google/*",
+  ]
+}
+
+source_set("thread") {
+  if (is_fuchsia) {
+    deps = [ "//src/graphics/magma/lib/magma/platform/zircon:thread" ]
+  } else {
+    deps = []
+  }
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/msd-arm-mali/src:*",
+    "//src/graphics/drivers/msd-intel-gen/src:*",
+    "//src/graphics/drivers/msd-vsi-vip/src:*",
+    "//src/graphics/lib/magma/src/libmagma:*",
+    "//src/graphics/magma/lib/magma/platform/zircon:*",
+    "//src/graphics/magma/lib/magma/util:*",
+    "//src/graphics/magma/tests/unit_tests:*",
+  ]
+  public_deps = [ ":thread_header" ]
+}
+
+static_library("event_header") {
+  public = [ "platform_event.h" ]
+  public_configs = [ ":platform_include_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/magma/lib/magma/platform/zircon:*",
+  ]
+  public_deps = [ "//src/graphics/magma/lib/magma/util:status" ]
+}
+
+source_set("event") {
+  if (is_fuchsia) {
+    deps = [ "//src/graphics/magma/lib/magma/platform/zircon:event" ]
+  } else {
+    deps = []
+  }
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/msd-arm-mali/src:*",
+    "//src/graphics/drivers/msd-intel-gen/src:*",
+    "//src/graphics/drivers/msd-vsi-vip/src:*",
+    "//src/graphics/magma/lib/magma_service/sys_driver/tests:*",
+    "//src/graphics/magma/tests/unit_tests:*",
+  ]
+  public_deps = [ ":event_header" ]
+}
+
+static_library("logger_provider_header") {
+  public = [ "platform_logger_provider.h" ]
+  public_configs = [ ":platform_include_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/lib/magma/src/libmagma:*",
+    "//src/graphics/lib/magma/src/libmagma_virt:*",
+    "//src/graphics/magma/*",
+    "//src/graphics/tests/vkext:*",
+  ]
+  public_deps = [ ":handle_header" ]
+}
+
+static_library("logger_header") {
+  public = [ "platform_logger.h" ]
+  public_configs = [ ":platform_include_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/*",
+    "//src/graphics/lib/magma/src/libmagma:*",
+    "//src/graphics/lib/magma/src/libmagma_virt:*",
+    "//src/graphics/magma/*",
+    "//src/graphics/tests/vkext:*",
+  ]
+}
+
+source_set("logger_impl") {
+  if (is_fuchsia) {
+    deps = [ "//src/graphics/magma/lib/magma/platform/zircon:logger" ]
+  } else if (is_linux) {
+    deps = [ "//src/graphics/magma/lib/magma/platform/linux:logger" ]
+  } else {
+    deps = []
+  }
+  visibility = [
+    ":*",
+    "//src/graphics/lib/magma/src/libmagma:*",
+    "//src/graphics/lib/magma/src/libmagma_virt:*",
+    "//src/graphics/magma/lib/magma/test_util:*",
+    "//src/graphics/magma/lib/magma_client/mock:*",
+    "//src/graphics/tests/vkext:*",
+  ]
+  public_deps = [
+    ":logger_header",
+    ":logger_provider_header",
+  ]
+}
+
+static_library("object_header") {
+  public = [ "platform_object.h" ]
+  public_configs = [ ":platform_include_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/magma/lib/magma/platform/zircon:*",
+  ]
+  public_deps = _COMMON_DEPS
+}
+
+source_set("object") {
+  if (is_fuchsia) {
+    deps = [ "//src/graphics/magma/lib/magma/platform/zircon:object" ]
+  } else {
+    deps = []
+  }
+  visibility = [
+    ":*",
+    "//src/graphics/magma/lib/magma/platform/zircon:*",
+    "//src/graphics/magma/lib/magma_service/sys_driver:*",
+  ]
+  public_deps = [ ":object_header" ]
+}
+
+static_library("semaphore_header") {
+  public = [ "platform_semaphore.h" ]
+  public_configs = [ ":platform_include_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/magma/lib/magma/platform/zircon:*",
+  ]
+  public_deps = [
+                  ":object",
+                  "//src/graphics/magma/lib/magma/util:macros",
+                  "//src/graphics/magma/lib/magma/util:status",
+                ] + _COMMON_DEPS
+}
+
+static_library("port_header") {
+  public = [ "platform_port.h" ]
+  public_configs = [ ":platform_include_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/magma/lib/magma/platform/zircon:*",
+  ]
+  public_deps = [ "//src/graphics/magma/lib/magma/util:status" ]
+}
+
+source_set("port") {
+  deps = []
+  deps += [ ":object" ]
+  if (is_fuchsia) {
+    deps += [ "//src/graphics/magma/lib/magma/platform/zircon:port" ]
+  }
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/msd-arm-mali/src:*",
+    "//src/graphics/drivers/msd-arm-mali/tests/hardware:*",
+    "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:*",
+    "//src/graphics/magma/tests/unit_tests:*",
+  ]
+  public_deps = [ ":port_header" ]
+}

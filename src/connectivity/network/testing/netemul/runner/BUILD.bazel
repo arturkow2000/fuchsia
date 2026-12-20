@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "default.shard",
+    shard = "default.shard.cml",
+    visibility = [
+        "//src/connectivity/network/testing/netemul/configurable-netstack/tests:__pkg__",
+        "//src/connectivity/network/testing/netemul/runner/tests/test-data:__subpackages__",
+        "//src/connectivity/network/tests/getifaddrs:__pkg__",
+    ],
+)

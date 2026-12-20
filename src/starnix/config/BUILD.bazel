@@ -1,0 +1,94 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_rust//rust:defs.bzl", "rust_lint_config")
+load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "resource",
+)
+load(
+    "//build/config/rust/lints:lint_configs.bzl",
+    "CLIPPY_WARN_DEFAULT",
+    "CLIPPY_WARN_PRODUCTION",
+    "RUSTC_LINT_CONFIGS",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_package(
+    name = "starnix_support.bootfs_files_package",
+    resources = [":starnix_profiles_resource"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# Named `starnix_profiles_resource` rather than `starnix.profiles` to avoid
+# colliding with the `starnix.profiles` source file in this package.
+resource(
+    name = "starnix_profiles_resource",
+    src = "starnix.profiles",
+    dest = "config/profiles/starnix.profiles",
+    visibility = ["//src/starnix:__subpackages__"],
+)
+
+# Bazel `lint_config` replaces the default lint configs instead of appending to
+# them like GN does, so the defaults from //build/config/rust/lints are merged
+# here. Kept as handwritten `config()` targets above the bazel2gn sentinel in
+# BUILD.gn because bazel2gn does not convert `rust_lint_config()`.
+#
+# Lints applied to all Starnix code, including tests: clippy_warn_default plus
+# the Starnix-specific lints.
+# @bazel2gn:skip
+_STARNIX_CLIPPY_SHARED = {
+    "wildcard_imports": "warn",
+}
+
+# @bazel2gn:skip
+_STARNIX_CLIPPY_TEST = CLIPPY_WARN_DEFAULT | _STARNIX_CLIPPY_SHARED
+
+# Lints applied to non-test Starnix code: additionally clippy_warn_production.
+# @bazel2gn:skip
+_STARNIX_CLIPPY_COMMON = CLIPPY_WARN_PRODUCTION | _STARNIX_CLIPPY_SHARED | {
+    "disallowed_types": "warn",
+}
+
+# @bazel2gn:skip
+rust_lint_config(
+    name = "starnix_clippy_lints",
+    clippy = select({
+        "@platforms//cpu:riscv64": _STARNIX_CLIPPY_COMMON,
+        "//conditions:default": _STARNIX_CLIPPY_COMMON | {
+            "undocumented_unsafe_blocks": "warn",
+        },
+    }),
+    rustc = RUSTC_LINT_CONFIGS,
+    visibility = [
+        "//src/starnix:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+# Lint config for Starnix test targets. Unlike GN, where test code does not get
+# the production lints, Bazel `rustc_library(with_unit_tests = True)` applies
+# the library's `lint_config` to its test target as well. Test targets that
+# trip production-only lints can instead be declared with an explicit
+# `rustc_test` that uses this config.
+# @bazel2gn:skip
+rust_lint_config(
+    name = "starnix_clippy_lints_test",
+    clippy = select({
+        "@platforms//cpu:riscv64": _STARNIX_CLIPPY_TEST,
+        "//conditions:default": _STARNIX_CLIPPY_TEST | {
+            "undocumented_unsafe_blocks": "warn",
+        },
+    }),
+    rustc = RUSTC_LINT_CONFIGS,
+    visibility = [
+        "//src/starnix:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)

@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["client.shard.cml"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/storage/benchmarks/fuchsia/pkgdir-component:__pkg__",
+        "//src/storage/fvm:__pkg__",
+        "//src/storage/fxfs/test:__pkg__",
+        "//src/sys/pkg/bin/system-updater:__pkg__",
+        "//src/sys/pkg/lib/package-directory:__pkg__",
+        "//src/sys/pkg/tests/pkgdir/test_realm_proxy:__pkg__",
+        "//src/sys/pkg/tests/system-update-checker:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)

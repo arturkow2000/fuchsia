@@ -1,0 +1,16 @@
+[
+    {
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.pci.root.OtherService\""
+        },
+        "expected": "abort",
+        "name": "Incorrect_Service"
+    },
+    {
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.pci.root.RootService\""
+        },
+        "expected": "match",
+        "name": "PciRoot"
+    }
+]

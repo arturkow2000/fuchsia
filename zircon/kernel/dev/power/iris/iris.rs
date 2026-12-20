@@ -1,0 +1,923 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+//
+// Ported from zircon/kernel/dev/power/iris/power.cc
+//
+// Iris SoC CPU Power and Performance Driver.
+//
+// Implements platform power lifecycle operations (reboot, shutdown, CPU on/off)
+// and hardware Operating Performance Point (OPP) frequency scaling across Iris CPU domains.
+
+use crate::kernel::types::PAddr;
+use crate::pdev_power::{
+    ActivePowerLevelConfig, ControlInterface, IdlePowerStateConfig, PdevPowerOps, PowerCpuState,
+    PowerDomainConfig, PowerRebootFlags, pdev_register_power, power_management_boot_boost_enabled,
+    power_management_register_domains, power_management_rppm_enabled,
+    power_management_set_rate_limits,
+};
+use crate::psci::{
+    psci_cpu_off, psci_cpu_on, psci_get_cpu_state, psci_system_off, psci_system_reset_cold,
+    psci_system_reset2_raw,
+};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use debug::dprintf;
+use kalloc::Box;
+use regio::{MmioBank, MmioPtr, Offset, RwSafe};
+#[cfg(ktest)]
+use unittest as _;
+use zx_status::Status;
+
+// Vendor-specific (bit 31) SYSTEM_RESET2 reset type to request a warm reset on Iris.
+const VENDOR_SPECIFIC_WARM_RESET_TYPE: u32 = 0x8000_0000;
+
+const POWER_DOMAIN_COUNT: usize = 4;
+
+const DOMAIN0_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x00);
+const DOMAIN1_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x08);
+const DOMAIN2_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x10);
+const DOMAIN3_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x18);
+const OPP_REG_PHYS_BASE: PAddr = PAddr(0x200c_0790);
+const OPP_BANK_SIZE: usize = 0x20;
+
+static OPP_REG_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
+
+const NO_REQUESTED_OPP: u64 = u64::MAX;
+
+// The last OPP the kernel requested for each domain, or `NO_REQUESTED_OPP` if none has been
+// requested yet. This is a record of the kernel's intent, not a cache of the hardware state: the
+// PERF_STATE registers can be changed behind the kernel's back (e.g. CAP firmware re-initializes
+// them when leaving S3), so every OPP set or get goes to the hardware and this value is only used
+// to re-apply the kernel's intent after such events. See b/576640818.
+static REQUESTED_OPPS: [AtomicU64; POWER_DOMAIN_COUNT] = [
+    AtomicU64::new(NO_REQUESTED_OPP),
+    AtomicU64::new(NO_REQUESTED_OPP),
+    AtomicU64::new(NO_REQUESTED_OPP),
+    AtomicU64::new(NO_REQUESTED_OPP),
+];
+
+#[cfg(ktest)]
+fn reset_requested_opps_for_test() {
+    for opp in &REQUESTED_OPPS {
+        opp.store(NO_REQUESTED_OPP, Ordering::SeqCst);
+    }
+}
+
+crate::ksync_kernel::declare_singleton_spinlock!(Domain0Lock);
+crate::ksync_kernel::declare_singleton_spinlock!(Domain1Lock);
+crate::ksync_kernel::declare_singleton_spinlock!(Domain2Lock);
+crate::ksync_kernel::declare_singleton_spinlock!(Domain3Lock);
+
+/// Acquires the spinlock corresponding to `domain_index` and executes `f`.
+fn with_domain_lock<R>(
+    domain_index: usize,
+    f: impl FnOnce() -> Result<R, Status>,
+) -> Result<R, Status> {
+    match domain_index {
+        0 => {
+            ksync::lock!(Domain0Lock::lock());
+            f()
+        }
+        1 => {
+            ksync::lock!(Domain1Lock::lock());
+            f()
+        }
+        2 => {
+            ksync::lock!(Domain2Lock::lock());
+            f()
+        }
+        3 => {
+            ksync::lock!(Domain3Lock::lock());
+            f()
+        }
+        _ => Err(Status::INVALID_ARGS),
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct DomainInfo {
+    opp_count: u32,
+    mmio_offset: u32,
+    boot_opp: u64,
+    floor_opp: u64,
+    reg_offset: Offset<u32, RwSafe>,
+}
+
+const DOMAIN_INFOS: [DomainInfo; 4] = [
+    // Domain 0 (Little)
+    DomainInfo {
+        opp_count: 22,
+        mmio_offset: 2,
+        boot_opp: 8,
+        floor_opp: 15,
+        reg_offset: DOMAIN0_REG_OFFSET,
+    },
+    // Domain 1 (Medium 1):
+    DomainInfo {
+        opp_count: 24,
+        mmio_offset: 0,
+        boot_opp: 11,
+        floor_opp: 20,
+        reg_offset: DOMAIN1_REG_OFFSET,
+    },
+    // Domain 2 (Medium 2):
+    DomainInfo {
+        opp_count: 24,
+        mmio_offset: 0,
+        boot_opp: 11,
+        floor_opp: 20,
+        reg_offset: DOMAIN2_REG_OFFSET,
+    },
+    // Domain 3 (Big):
+    DomainInfo {
+        opp_count: 23,
+        mmio_offset: 1,
+        boot_opp: 10,
+        floor_opp: 21,
+        reg_offset: DOMAIN3_REG_OFFSET,
+    },
+];
+
+/// Reboots the system via PSCI cold reset or vendor-specific warm reset for panic.
+extern "C" fn iris_reboot(flags: PowerRebootFlags) -> Result<(), Status> {
+    match flags {
+        PowerRebootFlags::Normal | PowerRebootFlags::Bootloader | PowerRebootFlags::Recovery => {
+            dprintf!(INFO, "Iris reboot: performing cold reset\n");
+            psci_system_reset_cold()
+        }
+        PowerRebootFlags::Panic => {
+            dprintf!(INFO, "Iris panic reboot: performing warm reset\n");
+            // On Iris VENDOR_SPECIFIC_WARM_RESET_TYPE ignores the cookie parameter.
+            psci_system_reset2_raw(VENDOR_SPECIFIC_WARM_RESET_TYPE, 0)
+        }
+    }
+}
+
+/// Shuts down the system via PSCI system off call.
+extern "C" fn iris_shutdown() -> Result<(), Status> {
+    psci_system_off()
+}
+
+/// Powers off the calling CPU core via PSCI cpu off call.
+extern "C" fn iris_cpu_off() -> Result<(), Status> {
+    psci_cpu_off()
+}
+
+/// Powers on the CPU core with the specified hardware ID via PSCI.
+extern "C" fn iris_cpu_on(hw_cpu_id: u64, entry: u64, context: u64) -> Result<(), Status> {
+    // SAFETY: `PdevPowerOps::cpu_on` callers (via `power_cpu_on`) supply the kernel secondary
+    // entry physical address and bootstrap context (or operator-authorized console arguments).
+    unsafe { psci_cpu_on(hw_cpu_id, entry, context) }
+}
+
+/// Retrieves the current power state of the CPU core with the specified hardware ID.
+extern "C" fn iris_get_cpu_state(
+    hw_cpu_id: u64,
+    out_state: *mut PowerCpuState,
+) -> Result<(), Status> {
+    if out_state.is_null() {
+        return Err(Status::INVALID_ARGS);
+    }
+    let state = psci_get_cpu_state(hw_cpu_id)?;
+    // SAFETY: `out_state` was checked non-null above, and `PdevPowerOps::get_cpu_state` callers
+    // supply a pointer valid for writes of `PowerCpuState`.
+    unsafe { out_state.write(state) };
+    Ok(())
+}
+
+/// Helper function to construct a `regio::MmioBank` for the OPP register block.
+fn get_opp_bank() -> Option<MmioBank<u32, RwSafe>> {
+    let base = OPP_REG_BASE.load(Ordering::Acquire);
+    if base.is_null() {
+        return None;
+    }
+    // SAFETY: `OPP_REG_BASE` is mapped into kernel address space during early boot
+    // and remains mapped for the kernel's lifetime.
+    let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(base) };
+    Some(MmioBank::new(ptr, OPP_BANK_SIZE))
+}
+
+/// Sets the active Operating Performance Point (OPP) for the specified power domain.
+extern "C" fn iris_opp_set(domain_id: u32, opp: u64) -> Result<(), Status> {
+    let Ok(domain_index) = usize::try_from(domain_id) else {
+        return Err(Status::INVALID_ARGS);
+    };
+    let Some(info) = DOMAIN_INFOS.get(domain_index) else {
+        return Err(Status::INVALID_ARGS);
+    };
+    if opp >= info.opp_count as u64 {
+        return Err(Status::INVALID_ARGS);
+    }
+
+    // Clamp the requested OPP to the hardware floor OPP as driver-level defense in depth.
+    let opp = opp.min(info.floor_opp);
+
+    // Always write the hardware, even if the requested OPP matches the last request. The
+    // PERF_STATE register is not exclusively owned by the kernel (see `REQUESTED_OPPS`), so
+    // skipping writes based on remembered state can silently leave the domain at the wrong OPP.
+    // Redundant writes are cheap: the GIA only interrupts the CAP firmware when PERF_STATE
+    // differs from the current DVFS state.
+    with_domain_lock(domain_index, || {
+        let Some(bank) = get_opp_bank() else {
+            return Err(Status::BAD_STATE);
+        };
+
+        let mmio_opp = (opp as u32) + info.mmio_offset;
+        // SAFETY: `info.reg_offset` is within `OPP_BANK_SIZE` (0x20) and aligned to 4 bytes.
+        let reg = unsafe { bank.at(info.reg_offset) };
+        reg.write(mmio_opp);
+        REQUESTED_OPPS[domain_index].store(opp, Ordering::Release);
+        Ok(())
+    })
+}
+
+/// Retrieves the active Operating Performance Point (OPP) for the specified power domain.
+extern "C" fn iris_opp_get(domain_id: u32, out_opp: *mut u64) -> Result<(), Status> {
+    if out_opp.is_null() {
+        return Err(Status::INVALID_ARGS);
+    }
+    let Ok(domain_index) = usize::try_from(domain_id) else {
+        return Err(Status::INVALID_ARGS);
+    };
+    let Some(info) = DOMAIN_INFOS.get(domain_index) else {
+        return Err(Status::INVALID_ARGS);
+    };
+
+    // Always read the hardware rather than remembered state; see `iris_opp_set`.
+    with_domain_lock(domain_index, || {
+        let Some(bank) = get_opp_bank() else {
+            return Err(Status::BAD_STATE);
+        };
+
+        // SAFETY: `info.reg_offset` is within `OPP_BANK_SIZE` (0x20) and aligned to 4 bytes.
+        let reg = unsafe { bank.at(info.reg_offset) };
+        let raw_val = reg.read();
+        let opp = raw_val.saturating_sub(info.mmio_offset) as u64;
+        // SAFETY: `out_opp` was checked non-null above.
+        unsafe {
+            *out_opp = opp;
+        }
+        Ok(())
+    })
+}
+
+/// Retrieves the number of supported OPP control domains.
+extern "C" fn iris_opp_get_domain_count(out_count: *mut usize) -> Result<(), Status> {
+    if out_count.is_null() {
+        return Err(Status::INVALID_ARGS);
+    }
+    // SAFETY: `out_count` was checked non-null above.
+    unsafe {
+        *out_count = POWER_DOMAIN_COUNT;
+    }
+    Ok(())
+}
+
+/// Re-applies the kernel's last requested OPP to every domain after returning from system
+/// suspend.
+///
+/// Leaving S3 cold-boots SSWRP_CPU, and the CAP M0 firmware's `cpu_dvfs_init()` rewrites the
+/// PERF_STATE registers with its own initial OPPs. The kernel scheduler's power level bookkeeping
+/// still reflects the OPPs it requested before suspend and will not issue a new request until
+/// demand crosses a level boundary, so without this the domains would run at the firmware OPPs
+/// for an unbounded time. Rewriting the requested OPPs brings the hardware back in line with the
+/// scheduler's bookkeeping.
+///
+/// Domains that have never had an OPP requested are left alone.
+extern "C" fn iris_system_resume() -> Result<(), Status> {
+    let mut result = Ok(());
+    for (domain_index, requested) in REQUESTED_OPPS.iter().enumerate() {
+        let opp = requested.load(Ordering::Acquire);
+        if opp == NO_REQUESTED_OPP {
+            continue;
+        }
+        if let Err(status) = iris_opp_set(domain_index as u32, opp) {
+            dprintf!(
+                CRITICAL,
+                "POWER: Failed to restore iris domain {} OPP {} on resume: {}\n",
+                domain_index,
+                opp,
+                status.into_raw()
+            );
+            // Keep going so the remaining domains are still restored; report the first error.
+            if result.is_ok() {
+                result = Err(status);
+            }
+        }
+    }
+    result
+}
+
+static IRIS_POWER_OPS: PdevPowerOps = PdevPowerOps {
+    reboot: Some(iris_reboot),
+    shutdown: Some(iris_shutdown),
+    cpu_off: Some(iris_cpu_off),
+    cpu_on: Some(iris_cpu_on),
+    get_cpu_state: Some(iris_get_cpu_state),
+    opp_set: Some(iris_opp_set),
+    opp_get: Some(iris_opp_get),
+    opp_get_domain_count: Some(iris_opp_get_domain_count),
+    system_resume: Some(iris_system_resume),
+};
+
+/// Early initialization hook for Iris power management and OPP register bank.
+#[unsafe(no_mangle)]
+pub extern "C" fn iris_power_init_early() {
+    dprintf!(INFO, "POWER: registering iris power hooks\n");
+    // Retrieves the mapped virtual address for the OPP peripheral block.
+    let vaddr = crate::arch_rs::arm64::periph_paddr_to_vaddr(OPP_REG_PHYS_BASE)
+        .map_or(core::ptr::null_mut(), |v| core::ptr::with_exposed_provenance_mut::<u32>(v.0));
+    OPP_REG_BASE.store(vaddr, Ordering::Release);
+
+    for (domain_id, info) in DOMAIN_INFOS.iter().enumerate() {
+        let _ = iris_opp_set(domain_id as u32, info.boot_opp);
+    }
+
+    pdev_register_power(&IRIS_POWER_OPS);
+}
+
+fn zbi_domains_complete(domains: &[zbi::CpuEnergyModelDomain]) -> bool {
+    domains.len() >= POWER_DOMAIN_COUNT
+        && domains[..POWER_DOMAIN_COUNT].iter().all(|d| d.opp_count > 0)
+}
+
+fn allocate_and_populate_from_domain_opps(
+    domain_index: usize,
+    domain: &zbi::CpuEnergyModelDomain,
+) -> Option<Box<[ActivePowerLevelConfig<'static>]>> {
+    let floor_opp = DOMAIN_INFOS.get(domain_index).map(|info| info.floor_opp).unwrap_or(u64::MAX);
+
+    let num_opps = (domain.opp_count as usize)
+        .min(domain.opps.len())
+        .min(zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize);
+
+    // Sort a 32-byte index array in ascending order of `(frequency_khz, capacity)` via insertion
+    // sort so power levels are non-decreasing in processing rate regardless of ZBI input order,
+    // without allocating a 640-byte `[CpuEnergyModelOpp; 32]` copy or `quicksort` scratch frame on
+    // the kernel stack.
+    let mut sorted_indices = [0u8; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize];
+    for i in 0..num_opps {
+        let mut j = i;
+        let key = {
+            let opp = &domain.opps[i];
+            (opp.frequency_khz, opp.capacity)
+        };
+        while j > 0 {
+            let prev_opp = &domain.opps[sorted_indices[j - 1] as usize];
+            if (prev_opp.frequency_khz, prev_opp.capacity) <= key {
+                break;
+            }
+            sorted_indices[j] = sorted_indices[j - 1];
+            j -= 1;
+        }
+        sorted_indices[j] = i as u8;
+    }
+    let sorted_indices_slice = &sorted_indices[..num_opps];
+
+    // First pass: count how many active OPP levels satisfy the floor OPP threshold.
+    // Iris hardware OPP index 0 corresponds to the fastest OPP, and index num_opps - 1
+    // corresponds to the slowest OPP. Since sorted_indices_slice is ascending (idx 0 = slowest),
+    // the hardware control argument is mapped as (num_opps - 1 - idx).
+    let mut valid_opp_count = 0usize;
+    for idx in 0..sorted_indices_slice.len() {
+        let control_arg = (num_opps - 1 - idx) as u64;
+        if control_arg <= floor_opp {
+            valid_opp_count += 1;
+        }
+    }
+
+    // Allocate filtered active OPP levels directly on the kernel heap rather than maintaining a
+    // transient stack array.
+    let mut uninit =
+        Box::<[ActivePowerLevelConfig<'static>]>::try_new_uninit_slice(valid_opp_count).ok()?;
+
+    if let Some(&last_opp_idx) = sorted_indices_slice.last() {
+        let max_freq = u64::from(domain.opps[last_opp_idx as usize].frequency_khz);
+        let mut write_idx = 0usize;
+        for (idx, &opp_idx) in sorted_indices_slice.iter().enumerate() {
+            let control_arg = (num_opps - 1 - idx) as u64;
+
+            // Filter out power levels below the hardware floor OPP (i.e. control_arg > floor_opp).
+            // Operating below this floor causes UFS storage controller and interconnect stalls.
+            if control_arg > floor_opp {
+                continue;
+            }
+
+            let opp = &domain.opps[opp_idx as usize];
+            let rate = if opp.capacity > 0 {
+                opp.capacity as u64
+            } else if max_freq > 0 {
+                u64::from(opp.frequency_khz)
+                    .saturating_mul(domain.max_rate)
+                    .div_ceil(max_freq)
+                    .max(1)
+            } else {
+                1
+            };
+            let power_nw = if opp.power_uw > 0 {
+                u64::from(opp.power_uw) * 1_000
+            } else {
+                rate.saturating_mul(200_000).saturating_add(10_000_000)
+            };
+            let static_power_nw = u64::from(opp.static_power_uw) * 1_000;
+
+            uninit[write_idx].write(ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: rate,
+                active_power_nw: power_nw,
+                static_power_nw,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: control_arg,
+                diagnostic_name: "OPP",
+            });
+            write_idx += 1;
+        }
+        debug_assert_eq!(write_idx, valid_opp_count);
+    }
+
+    // SAFETY: All elements from 0 to valid_opp_count-1 in `uninit` were explicitly initialized
+    // above.
+    Some(unsafe { uninit.assume_init() })
+}
+
+/// Initializes Iris power domains and energy models for the kernel scheduler.
+///
+/// Both the `kernel.power.rppm` boot option and a valid, populated `domains` array
+/// in the ZBI must be present to enable OPP control on Iris.
+///
+/// # Safety
+///
+/// If `domains` is non-null and `domain_count` > 0, caller must ensure `domains` points
+/// to a valid array of `domain_count` initialized `zbi::CpuEnergyModelDomain` structs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iris_power_init(
+    domains: *const zbi::CpuEnergyModelDomain,
+    domain_count: usize,
+) {
+    if !power_management_rppm_enabled() {
+        dprintf!(INFO, "POWER: Iris energy model registration disabled by boot option\n");
+        return;
+    }
+
+    if domains.is_null() || domain_count == 0 {
+        dprintf!(INFO, "POWER: Iris energy model not supplied in ZBI, skipping registration\n");
+        return;
+    }
+
+    // SAFETY: Pointer and count are guaranteed valid by caller if non-null and non-zero.
+    let domain_slice = unsafe { core::slice::from_raw_parts(domains, domain_count) };
+    // EnergyModel rejects domains without active levels, and one invalid domain fails
+    // registration for every domain, so validate all of them up front.
+    if !zbi_domains_complete(domain_slice) {
+        dprintf!(
+            INFO,
+            "POWER: Iris energy model in ZBI is empty or incomplete, skipping registration\n"
+        );
+        return;
+    }
+
+    dprintf!(INFO, "POWER: initializing iris power domains from ZBI energy model payload\n");
+
+    // Allocate power level descriptors on the kernel heap using `kalloc::Box` rather than on the
+    // kernel stack. The combined 4 domains have ~97 total levels (~4.6 KB), which would consume a
+    // significant portion of the limited kernel stack (8-16 KB).
+    let Some(levels_d0) = allocate_and_populate_from_domain_opps(0, &domain_slice[0]) else {
+        dprintf!(CRITICAL, "POWER: Failed to allocate memory for iris domain 0 power levels\n");
+        return;
+    };
+    let Some(levels_d1) = allocate_and_populate_from_domain_opps(1, &domain_slice[1]) else {
+        dprintf!(CRITICAL, "POWER: Failed to allocate memory for iris domain 1 power levels\n");
+        return;
+    };
+    let Some(levels_d2) = allocate_and_populate_from_domain_opps(2, &domain_slice[2]) else {
+        dprintf!(CRITICAL, "POWER: Failed to allocate memory for iris domain 2 power levels\n");
+        return;
+    };
+    let Some(levels_d3) = allocate_and_populate_from_domain_opps(3, &domain_slice[3]) else {
+        dprintf!(CRITICAL, "POWER: Failed to allocate memory for iris domain 3 power levels\n");
+        return;
+    };
+
+    let idle_states = [IdlePowerStateConfig::ARM_WFI];
+    let domain_configs = [
+        // Domain 0: Little (CPUs 0-1)
+        PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 0x03,
+            active_levels: &levels_d0,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        },
+        // Domain 1: Medium 1 (CPUs 2-4)
+        PowerDomainConfig {
+            domain_id: 1,
+            cpu_mask: 0x1c,
+            active_levels: &levels_d1,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        },
+        // Domain 2: Medium 2 (CPUs 5-6)
+        PowerDomainConfig {
+            domain_id: 2,
+            cpu_mask: 0x60,
+            active_levels: &levels_d2,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        },
+        // Domain 3: Big (CPU 7)
+        PowerDomainConfig {
+            domain_id: 3,
+            cpu_mask: 0x80,
+            active_levels: &levels_d3,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        },
+    ];
+
+    if let Err(status) = power_management_register_domains(&domain_configs) {
+        dprintf!(CRITICAL, "POWER: Failed to register iris power domains: {}\n", status.into_raw());
+        return;
+    }
+
+    dprintf!(INFO, "POWER: Registered iris power domains\n");
+
+    // When boot boosting is enabled, lock processing rates to boot OPPs during startup to ensure
+    // responsive boot performance, prevent the system from dropping to lower OPPs during I/O gaps,
+    // and prevent excessive thermal dissipation before userspace thermal services initialize.
+    //
+    // Note: power_management_set_rate_limits operates in userspace rate units (scale of 1000)
+    // where rate = round(capacity * 1000 / max_system_capacity=1024):
+    // - Domain 0 (Little, CPUs 0-1): Boot OPP 8 (1.882 GHz, cap 200) -> rate 196
+    // - Domain 1 (Medium 1, CPUs 2-4): Boot OPP 11 (1.785 GHz, cap 556) -> rate 543
+    // - Domain 2 (Medium 2, CPUs 5-6): Boot OPP 11 (1.785 GHz, cap 555) -> rate 542
+    // - Domain 3 (Big, CPU 7): Boot OPP 10 (2.208 GHz, cap 811) -> rate 792
+    if power_management_boot_boost_enabled() {
+        if let Err(status) = power_management_set_rate_limits(0x03, 196, 196) {
+            dprintf!(
+                CRITICAL,
+                "POWER: Failed to set iris domain 0 boot performance limits: {}\n",
+                status.into_raw()
+            );
+        }
+        if let Err(status) = power_management_set_rate_limits(0x1c, 543, 543) {
+            dprintf!(
+                CRITICAL,
+                "POWER: Failed to set iris domain 1 boot performance limits: {}\n",
+                status.into_raw()
+            );
+        }
+        if let Err(status) = power_management_set_rate_limits(0x60, 542, 542) {
+            dprintf!(
+                CRITICAL,
+                "POWER: Failed to set iris domain 2 boot performance limits: {}\n",
+                status.into_raw()
+            );
+        }
+        if let Err(status) = power_management_set_rate_limits(0x80, 792, 792) {
+            dprintf!(
+                CRITICAL,
+                "POWER: Failed to set iris domain 3 boot performance limits: {}\n",
+                status.into_raw()
+            );
+        }
+    }
+}
+
+/// In-kernel unit tests for the Iris power driver.
+#[cfg(ktest)]
+#[unittest::suite(name = "iris_power")]
+mod tests {
+    use super::{Box, OPP_REG_BASE, Ordering};
+    use unittest::{assert_eq, assert_err, assert_false, assert_ok, assert_true};
+    use zx_status::Status;
+
+    /// Tests that passing a null output pointer to get_cpu_state returns INVALID_ARGS.
+    #[test]
+    fn test_iris_get_cpu_state_null_arg() {
+        assert_err!(super::iris_get_cpu_state(0, core::ptr::null_mut()), Status::INVALID_ARGS);
+    }
+
+    /// Tests that with_domain_lock acquires and releases domain spinlocks properly.
+    #[test]
+    fn test_iris_domain_spinlock() {
+        for domain in 0..4 {
+            assert_ok!(super::with_domain_lock(domain, || Ok(())));
+        }
+        assert_err!(super::with_domain_lock(4, || Ok(())), Status::INVALID_ARGS);
+    }
+
+    /// Tests opp_get_domain_count.
+    #[test]
+    fn test_iris_opp_get_domain_count() {
+        assert_err!(super::iris_opp_get_domain_count(core::ptr::null_mut()), Status::INVALID_ARGS);
+
+        let mut count = 0usize;
+        assert_ok!(super::iris_opp_get_domain_count(&mut count));
+        assert_eq!(count, 4);
+    }
+
+    /// Tests opp_get and opp_set with mock backing memory, verifying the hardware is the source of truth.
+    #[test]
+    fn test_iris_opp_get_set() {
+        super::reset_requested_opps_for_test();
+        let mut mock_reg_bank = [0u32; 8];
+        let old_base = OPP_REG_BASE.swap(mock_reg_bank.as_mut_ptr(), Ordering::SeqCst);
+
+        // Test Domain 0 (mmio_offset = 2)
+        assert_ok!(super::iris_opp_set(0, 5));
+        assert_eq!(mock_reg_bank[0], 7); // 5 + 2
+        assert_eq!(super::REQUESTED_OPPS[0].load(Ordering::SeqCst), 5);
+
+        let mut opp = 0u64;
+        assert_ok!(super::iris_opp_get(0, &mut opp));
+        assert_eq!(opp, 5);
+
+        // Setting the same OPP again must still write the hardware, so that an out-of-band
+        // change to the register (e.g. firmware re-initialization on resume) is corrected.
+        mock_reg_bank[0] = 0xbeef;
+        assert_ok!(super::iris_opp_set(0, 5));
+        assert_eq!(mock_reg_bank[0], 7); // Rewritten despite matching the last request.
+
+        // Getting the OPP must reflect an out-of-band change to the register.
+        mock_reg_bank[0] = 9; // OPP 7 + mmio_offset 2
+        assert_ok!(super::iris_opp_get(0, &mut opp));
+        assert_eq!(opp, 7);
+        // The last request is unaffected by reads.
+        assert_eq!(super::REQUESTED_OPPS[0].load(Ordering::SeqCst), 5);
+
+        // Setting a different OPP writes to MMIO and records the request.
+        assert_ok!(super::iris_opp_set(0, 6));
+        assert_eq!(mock_reg_bank[0], 8); // 6 + 2
+        assert_eq!(super::REQUESTED_OPPS[0].load(Ordering::SeqCst), 6);
+
+        // Test Domain 3 (mmio_offset = 1, reg offset 0x18 -> index 6)
+        assert_ok!(super::iris_opp_set(3, 10));
+        assert_eq!(mock_reg_bank[6], 11); // 10 + 1
+
+        assert_ok!(super::iris_opp_get(3, &mut opp));
+        assert_eq!(opp, 10);
+
+        // Test Out of bounds domain
+        assert_err!(super::iris_opp_set(4, 0), Status::INVALID_ARGS);
+        assert_err!(super::iris_opp_get(4, &mut opp), Status::INVALID_ARGS);
+
+        // Test Out of bounds opp
+        assert_err!(super::iris_opp_set(0, 22), Status::INVALID_ARGS);
+
+        // Restore original base pointer and reset the requested OPPs.
+        OPP_REG_BASE.store(old_base, Ordering::SeqCst);
+        super::reset_requested_opps_for_test();
+    }
+
+    /// Tests that system_resume rewrites the last requested OPP for every domain that has one.
+    #[test]
+    fn test_iris_system_resume_restores_requested_opps() {
+        super::reset_requested_opps_for_test();
+        let mut mock_reg_bank = [0u32; 8];
+        let old_base = OPP_REG_BASE.swap(mock_reg_bank.as_mut_ptr(), Ordering::SeqCst);
+
+        // With nothing requested yet, resume is a no-op.
+        assert_ok!(super::iris_system_resume());
+        for reg in mock_reg_bank {
+            assert_eq!(reg, 0);
+        }
+
+        // Request OPPs on domains 0 and 3 only.
+        assert_ok!(super::iris_opp_set(0, 5)); // reg index 0 = 5 + 2
+        assert_ok!(super::iris_opp_set(3, 10)); // reg index 6 = 10 + 1
+        assert_eq!(mock_reg_bank[0], 7);
+        assert_eq!(mock_reg_bank[6], 11);
+
+        // Simulate firmware re-initializing the registers while suspended.
+        mock_reg_bank[0] = 0xa + 2;
+        mock_reg_bank[2] = 0xb; // domain 1, never requested
+        mock_reg_bank[4] = 0xb; // domain 2, never requested
+        mock_reg_bank[6] = 0xa + 1;
+
+        assert_ok!(super::iris_system_resume());
+
+        // Requested domains are restored; untouched domains keep the firmware value.
+        assert_eq!(mock_reg_bank[0], 7);
+        assert_eq!(mock_reg_bank[2], 0xb);
+        assert_eq!(mock_reg_bank[4], 0xb);
+        assert_eq!(mock_reg_bank[6], 11);
+
+        // Restore original base pointer and reset the requested OPPs.
+        OPP_REG_BASE.store(old_base, Ordering::SeqCst);
+        super::reset_requested_opps_for_test();
+    }
+
+    const EMPTY_DOMAINS: [zbi::CpuEnergyModelDomain; 4] = [zbi::CpuEnergyModelDomain {
+        cpu_mask: 0,
+        max_rate: 0,
+        domain_id: 0,
+        opp_count: 0,
+        opps: [zbi::CpuEnergyModelOpp {
+            frequency_khz: 0,
+            capacity: 0,
+            power_uw: 0,
+            voltage_mv: 0,
+            static_power_uw: 0,
+        }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
+    }; 4];
+
+    /// Tests that passing a null or empty config to `iris_power_init` returns gracefully.
+    #[test]
+    fn test_iris_power_init_null_or_empty_config() {
+        // SAFETY: Testing null pointer handling.
+        unsafe {
+            super::iris_power_init(core::ptr::null(), 0);
+        }
+        // SAFETY: Pointer and length are valid for call duration.
+        unsafe {
+            super::iris_power_init(EMPTY_DOMAINS.as_ptr(), EMPTY_DOMAINS.len());
+        }
+    }
+
+    /// Tests `zbi_domains_complete` across domain counts and per-domain `opp_count` values.
+    #[test]
+    fn test_zbi_domains_complete() {
+        assert_false!(super::zbi_domains_complete(&EMPTY_DOMAINS[..3]));
+        assert_false!(super::zbi_domains_complete(&EMPTY_DOMAINS));
+
+        // Allocate the 2,656-byte 4-domain fixture on the kernel heap to keep it off the 8 KB
+        // kernel thread stack.
+        let mut uninit =
+            Box::<[zbi::CpuEnergyModelDomain]>::try_new_uninit_slice(EMPTY_DOMAINS.len()).unwrap();
+        for slot in uninit.iter_mut() {
+            slot.write(EMPTY_DOMAINS[0]);
+        }
+        // SAFETY: Every element in `uninit` was initialized above.
+        let mut domains = unsafe { uninit.assume_init() };
+        domains[0].opp_count = 1;
+        domains[1].opp_count = 1;
+        domains[2].opp_count = 1;
+        assert_false!(super::zbi_domains_complete(&domains));
+
+        domains[3].opp_count = 1;
+        assert_true!(super::zbi_domains_complete(&domains));
+    }
+
+    /// Tests that zero-capacity OPPs clamp frequency-derived processing rates to at least 1.
+    #[test]
+    fn test_allocate_and_populate_zero_capacity_clamps_rate() {
+        let mut domain = zbi::CpuEnergyModelDomain {
+            cpu_mask: 0x03,
+            max_rate: 0,
+            domain_id: 0,
+            opp_count: 2,
+            opps: [zbi::CpuEnergyModelOpp {
+                frequency_khz: 0,
+                capacity: 0,
+                power_uw: 0,
+                voltage_mv: 0,
+                static_power_uw: 0,
+            }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
+        };
+        domain.opps[0].frequency_khz = 500_000;
+        domain.opps[1].frequency_khz = 1_000_000;
+
+        let levels = super::allocate_and_populate_from_domain_opps(0, &domain).unwrap();
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[0].processing_rate, 1);
+        assert_eq!(levels[1].processing_rate, 1);
+
+        // With a non-zero `max_rate`, zero-capacity OPPs scale proportionally by frequency via
+        // `div_ceil`, while `frequency_khz == 0` still clamps to 1.
+        domain.max_rate = 100;
+        domain.opp_count = 3;
+        domain.opps[0].frequency_khz = 0;
+        domain.opps[1].frequency_khz = 500_000;
+        domain.opps[2].frequency_khz = 1_000_000;
+        let scaled = super::allocate_and_populate_from_domain_opps(0, &domain).unwrap();
+        assert_eq!(scaled.len(), 3);
+        assert_eq!(scaled[0].processing_rate, 1);
+        assert_eq!(scaled[1].processing_rate, 50);
+        assert_eq!(scaled[2].processing_rate, 100);
+    }
+
+    /// Tests OPP sorting and `static_power_uw` conversion when populating active levels.
+    #[test]
+    fn test_allocate_and_populate_opp_sorting() {
+        // Ascending OPPs (500MHz, 1000MHz, 2000MHz) with non-monotonic static leakage (1800 uW ->
+        // 1500 uW -> 3200 uW).
+        let mut domain = zbi::CpuEnergyModelDomain {
+            cpu_mask: 0x03,
+            max_rate: 150,
+            domain_id: 0,
+            opp_count: 3,
+            opps: [zbi::CpuEnergyModelOpp {
+                frequency_khz: 0,
+                capacity: 0,
+                power_uw: 0,
+                voltage_mv: 0,
+                static_power_uw: 0,
+            }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
+        };
+        domain.opps[0] = zbi::CpuEnergyModelOpp {
+            frequency_khz: 500_000,
+            capacity: 50,
+            power_uw: 100,
+            voltage_mv: 700,
+            static_power_uw: 1_800,
+        };
+        domain.opps[1] = zbi::CpuEnergyModelOpp {
+            frequency_khz: 1_000_000,
+            capacity: 100,
+            power_uw: 200,
+            voltage_mv: 800,
+            static_power_uw: 1_500,
+        };
+        domain.opps[2] = zbi::CpuEnergyModelOpp {
+            frequency_khz: 2_000_000,
+            capacity: 150,
+            power_uw: 300,
+            voltage_mv: 900,
+            static_power_uw: 3_200,
+        };
+
+        let asc_levels = super::allocate_and_populate_from_domain_opps(0, &domain).unwrap();
+
+        // Reverse in place to test descending OPPs (2000MHz, 1000MHz, 500MHz) without allocating a
+        // second 664-byte `CpuEnergyModelDomain` on the kernel stack.
+        domain.opps[..3].reverse();
+        let desc_levels = super::allocate_and_populate_from_domain_opps(0, &domain).unwrap();
+
+        assert_eq!(asc_levels.len(), 3);
+        assert_eq!(desc_levels.len(), 3);
+        for (asc, desc) in asc_levels.iter().zip(desc_levels.iter()) {
+            assert_eq!(asc.options, desc.options);
+            assert_eq!(asc.processing_rate, desc.processing_rate);
+            assert_eq!(asc.active_power_nw, desc.active_power_nw);
+            assert_eq!(asc.static_power_nw, desc.static_power_nw);
+            assert_eq!(asc.control_interface, desc.control_interface);
+            assert_eq!(asc.control_argument, desc.control_argument);
+            assert_true!(asc.diagnostic_name == desc.diagnostic_name);
+        }
+        assert_true!(*asc_levels == *desc_levels);
+
+        // Verify 0-based active level ordering: Level 0 = 50 (ctrl arg 2), Level 1 = 100 (ctrl arg
+        // 1), Level 2 = 150 (ctrl arg 0).
+        assert_eq!(asc_levels[0].processing_rate, 50);
+        assert_eq!(asc_levels[0].active_power_nw, 100_000);
+        assert_eq!(asc_levels[0].static_power_nw, 1_800_000);
+        assert_eq!(asc_levels[0].control_interface, super::ControlInterface::CpuDriver);
+        assert_eq!(asc_levels[0].control_argument, 2);
+
+        assert_eq!(asc_levels[1].processing_rate, 100);
+        assert_eq!(asc_levels[1].active_power_nw, 200_000);
+        assert_eq!(asc_levels[1].static_power_nw, 1_500_000);
+        assert_eq!(asc_levels[1].control_argument, 1);
+
+        assert_eq!(asc_levels[2].processing_rate, 150);
+        assert_eq!(asc_levels[2].active_power_nw, 300_000);
+        assert_eq!(asc_levels[2].static_power_nw, 3_200_000);
+        assert_eq!(asc_levels[2].control_argument, 0);
+    }
+
+    /// Tests that allocate_and_populate_from_domain_opps filters out power levels below floor_opp.
+    #[test]
+    fn test_allocate_and_populate_opp_filtering_below_floor() {
+        // Create a domain with 24 OPPs (frequencies 100MHz to 2400MHz, ctrl args 0..23).
+        let mut domain = zbi::CpuEnergyModelDomain {
+            cpu_mask: 0x60,
+            max_rate: 2400,
+            domain_id: 2,
+            opp_count: 24,
+            opps: [zbi::CpuEnergyModelOpp {
+                frequency_khz: 0,
+                capacity: 0,
+                power_uw: 0,
+                voltage_mv: 0,
+                static_power_uw: 0,
+            }; zbi::KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS as usize],
+        };
+        for (i, opp) in domain.opps.iter_mut().enumerate().take(24) {
+            *opp = zbi::CpuEnergyModelOpp {
+                frequency_khz: ((i + 1) * 100_000) as u32,
+                capacity: ((i + 1) * 100) as u32,
+                power_uw: ((i + 1) * 50) as u32,
+                voltage_mv: 800,
+                static_power_uw: ((i + 1) * 10) as u32,
+            };
+        }
+
+        // Domain 2 has floor_opp = 20. Control args > 20 (i.e. 21..23) must be filtered out.
+        let levels = super::allocate_and_populate_from_domain_opps(2, &domain).unwrap();
+
+        // 21 active OPP levels (ctrl args 0..20).
+        assert_eq!(levels.len(), 21);
+
+        // Slowest active level (index 0) should correspond to floor_opp (ctrl arg 20).
+        assert_eq!(levels[0].control_argument, 20);
+        assert_eq!(levels[0].processing_rate, 400);
+        assert_eq!(levels[0].static_power_nw, 40_000);
+
+        // Fastest active level (index 20) should correspond to max OPP (ctrl arg 0).
+        assert_eq!(levels[20].control_argument, 0);
+        assert_eq!(levels[20].processing_rate, 2400);
+        assert_eq!(levels[20].static_power_nw, 240_000);
+    }
+}

@@ -1,0 +1,111 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    children: [
+        {
+            name: "video-decoder-ffd00000",
+            url: "fuchsia-pkg://fuchsia.com/amlogic_decoder#meta/amlogic_video_decoder.cm",
+            compatible: "amlogic,g12b-vdec",
+        },
+    ],
+    offer: [
+        {
+            name: "canvas",
+            service: "fuchsia.hardware.amlogiccanvas.Service",
+            from: "#canvas-ff638000",
+            to: "#video-decoder-ffd00000",
+            constraints: {},
+        },
+        {
+            name: "clock-dos",
+            service: "fuchsia.hardware.clock.Service",
+            from: "#clock-controller-ff63c000",
+            to: "#video-decoder-ffd00000",
+            constraints: { clock_id: 65543 },
+        },
+        {
+            name: "clock-dos-vdec",
+            service: "fuchsia.hardware.clock.Service",
+            from: "#clock-controller-ff63c000",
+            to: "#video-decoder-ffd00000",
+            constraints: { clock_id: 65541 },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#video-decoder-ffd00000",
+            constraints: {
+                // Order must match the `MmioRegion` indices used by amlogic_video_decoder.
+                mmio: [
+                    {
+                        name: "cbus-reset",
+                        address: 0xffd01000,
+                        size: 0x1000,
+                    },
+                    {
+                        name: "cbus-demux",
+                        address: 0xffd06000,
+                        size: 0x1000,
+                    },
+                    {
+                        name: "cbus-parser",
+                        address: 0xffd0e000,
+                        size: 0x1000,
+                    },
+                    {
+                        name: "dos",
+                        address: 0xff620000,
+                        size: 0x10000,
+                    },
+                    {
+                        name: "hiu",
+                        address: 0xff63c000,
+                        size: 0x1000,
+                    },
+                    {
+                        name: "aobus",
+                        address: 0xff800000,
+                        size: 0x1000,
+                    },
+                    {
+                        name: "dmc",
+                        address: 0xff638000,
+                        size: 0x2000,
+                    },
+                ],
+
+                // Order must match the `Interrupt` indices used by amlogic_video_decoder.
+                interrupts: [
+                    {
+                        name: "demux",
+                        number: 55,
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "parser",
+                        number: 64,
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "dos-mbox-0",
+                        number: 75,
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "dos-mbox-1",
+                        number: 76,
+                        mode: "EdgeHigh",
+                    },
+                ],
+                btis: [
+                    {
+                        name: "vdec",
+                        id: 2,
+                    },
+                ],
+            },
+        },
+    ],
+}

@@ -1,0 +1,31 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
+
+import("//build/bazel/bazel_fuchsia_test_package.gni")
+
+# LINT.IfChange(echo_integration_test_cpp)
+bazel_fuchsia_test_package("echo_integration_test_cpp") {
+  bazel_config = "fuchsia_platform"
+  test_component_names = [ "echo_integration_test" ]
+}
+
+# LINT.ThenChange(BUILD.bazel:echo_integration_test_cpp)
+
+# LINT.IfChange(subpackaged_echo_integration_test_cpp)
+bazel_fuchsia_test_package("subpackaged_echo_integration_test_cpp") {
+  bazel_config = "fuchsia_platform"
+  test_component_names = [ "default" ]
+}
+
+# LINT.ThenChange(BUILD.bazel:subpackaged_echo_integration_test_cpp)
+
+group("hermetic_tests") {
+  testonly = true
+  deps = [
+    ":echo_integration_test_cpp",
+    ":subpackaged_echo_integration_test_cpp",
+  ]
+}

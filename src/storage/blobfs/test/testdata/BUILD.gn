@@ -1,0 +1,23 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/dist/resource.gni")
+
+# Used by //src/storage/blobfs/* tests in GN.
+resource("test_binary_resource") {
+  testonly = true
+  sources = [ "test_binary.zstd" ]
+  outputs = [ "data/test_binary.zstd" ]
+  visibility = [ "//src/storage/blobfs/*" ]
+}
+
+resource("blobfs_images") {
+  testonly = true
+  sources = [
+    "blobfs.8.4.img.zstd",
+    "blobfs.9.4.img.zstd",
+  ]
+  outputs = [ "data/{{source_file_part}}" ]
+  visibility = [ "//src/storage/blobfs/*" ]
+}

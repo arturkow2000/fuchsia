@@ -1,0 +1,26 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/cpp/library_headers.gni")
+
+library_headers("headers") {
+  public = [
+    "capabilities.h",
+    "capabilities/pci_express.h",
+    "capabilities/power_management.h",
+    "config.h",
+    "include/lib/pci/constants.h",
+    "include/lib/pci/hw.h",
+  ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+    "//sdk/lib/driver/mmio/cpp",
+    "//zircon/system/ulib/hwreg",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+group("cpp") {
+  public_deps = [ ":headers" ]
+}

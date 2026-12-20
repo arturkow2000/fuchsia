@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_config//:defs.bzl", "build_config")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_shac_test.bzl", "host_shac_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["drivers/FHCP.json"],
+    visibility = ["//src/devices/lib/driver-static-checks:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        ":shac_test",
+        "//build/assembly/tools/assembly_config:host_tests",
+        "//build/assembly/tools/generate_assembly_scrutiny_configs:host_tests",
+        "//build/assembly/tools/mos_tool:host_tests",
+        "//build/bazel/scripts:fetch_cipd_prebuilt_test",
+        "//build/bazel/scripts:generate_fx_host_tool_test",
+        "//build/go:verify_golden_go_proto_file_test",
+        "//build/resultstore:host_tests",
+        "//build/scripts:host_tests",
+        "//build/sdk/generate_version_history:generate_version_history_unittest",
+        "//build/testing/formal_verification:host_tests",
+        "//build/tracer:action_tracer_test",
+        "//build/tracer:output_cacher_test",
+        "//build/tracer:restat_cacher_test",
+        "//build/tui:host_tests",
+    ],
+)
+
+host_shac_test(
+    name = "shac_test",
+    src = "shac_test.star",
+    data = [
+        "shac.star",
+        # Executed for real by some tests, rather than mocked.
+        "//:prebuilt/third_party/gn/%s/gn" % build_config.host_tag,
+        "//scripts/shac:starlark_files",
+    ],
+)

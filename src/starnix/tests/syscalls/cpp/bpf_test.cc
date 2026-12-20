@@ -1,0 +1,3039 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "third_party/android/platform/bionic/libc/kernel/uapi/linux/bpf.h"
+
+#include <fcntl.h>
+#include <lib/fit/defer.h>
+#include <lib/fit/result.h>
+#include <netinet/in.h>
+#include <sys/epoll.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <syscall.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <fstream>
+#include <optional>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include <fbl/unique_fd.h>
+#include <gtest/gtest.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
+
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+#include "src/starnix/tests/syscalls/cpp/test_helper.h"
+#include "third_party/android/platform/bionic/libc/kernel/uapi/linux/btf.h"
+
+#ifndef CAP_PERFMON
+#define CAP_PERFMON 38
+#endif
+
+#ifndef CAP_BPF
+#define CAP_BPF 39
+#endif
+
+#define BPF_LOAD_MAP(reg, value)                               \
+  bpf_insn{                                                    \
+      .code = BPF_LD | BPF_DW,                                 \
+      .dst_reg = reg,                                          \
+      .src_reg = 1,                                            \
+      .off = 0,                                                \
+      .imm = static_cast<int32_t>(value),                      \
+  },                                                           \
+      bpf_insn {                                               \
+    .code = 0, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0, \
+  }
+
+#define BPF_LOAD_OFFSET(dst, src, offset)                                                       \
+  bpf_insn {                                                                                    \
+    .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = dst, .src_reg = src, .off = offset, .imm = 0, \
+  }
+
+#define BPF_MOV_IMM(reg, value)                                                    \
+  bpf_insn {                                                                       \
+    .code = BPF_ALU64 | BPF_MOV | BPF_IMM, .dst_reg = reg, .src_reg = 0, .off = 0, \
+    .imm = static_cast<int32_t>(value),                                            \
+  }
+
+#define BPF_MOV_REG(dst, src)                                                                \
+  bpf_insn {                                                                                 \
+    .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = dst, .src_reg = src, .off = 0, .imm = 0, \
+  }
+
+#define BPF_ADD_IMM(reg, value)                                                  \
+  bpf_insn {                                                                     \
+    .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = reg, .src_reg = 0, .off = 0, \
+    .imm = static_cast<int32_t>(value),                                          \
+  }
+
+#define BPF_CALL_EXTERNAL(function)                                   \
+  bpf_insn {                                                          \
+    .code = BPF_JMP | BPF_CALL, .dst_reg = 0, .src_reg = 0, .off = 0, \
+    .imm = static_cast<int32_t>(function),                            \
+  }
+
+#define BPF_STORE_B(ptr, value)                                               \
+  bpf_insn {                                                                  \
+    .code = BPF_ST | BPF_B | BPF_MEM, .dst_reg = ptr, .src_reg = 0, .off = 0, \
+    .imm = static_cast<int32_t>(value),                                       \
+  }
+
+#define BPF_STORE_W(ptr, value)                                               \
+  bpf_insn {                                                                  \
+    .code = BPF_ST | BPF_W | BPF_MEM, .dst_reg = ptr, .src_reg = 0, .off = 0, \
+    .imm = static_cast<int32_t>(value),                                       \
+  }
+
+#define BPF_RETURN() \
+  bpf_insn { .code = BPF_JMP | BPF_EXIT, .dst_reg = 0, .src_reg = 0, .off = 0, .imm = 0, }
+
+#define BPF_JNE_IMM(dst, value, offset)                                             \
+  bpf_insn {                                                                        \
+    .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = dst, .src_reg = 0, .off = offset, \
+    .imm = static_cast<int32_t>(value),                                             \
+  }
+
+#define BPF_JLT_REG(dst, src, offset)                                                           \
+  bpf_insn {                                                                                    \
+    .code = BPF_JMP | BPF_JLT | BPF_X, .dst_reg = dst, .src_reg = src, .off = offset, .imm = 0, \
+  }
+
+namespace {
+
+TEST(BpfTest, ProgRun) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
+  }
+
+  struct bpf_insn prog[] = {
+      {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 42},
+      {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+  };
+
+  union bpf_attr attr = {};
+  attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+  attr.insns = reinterpret_cast<uint64_t>(prog);
+  attr.insn_cnt = sizeof(prog) / sizeof(prog[0]);
+  attr.license = reinterpret_cast<uint64_t>("GPL");
+
+  int prog_fd = static_cast<int>(syscall(__NR_bpf, BPF_PROG_LOAD, &attr, sizeof(attr)));
+  ASSERT_GE(prog_fd, 0);
+
+  uint8_t data_in[128] = {0};
+  struct __sk_buff ctx_in = {};
+  uint8_t data_out[128] = {0};
+  struct __sk_buff ctx_out = {};
+
+  union bpf_attr run_attr = {};
+  run_attr.test.prog_fd = prog_fd;
+  run_attr.test.data_size_in = sizeof(data_in);
+  run_attr.test.data_in = reinterpret_cast<uint64_t>(data_in);
+  run_attr.test.ctx_size_in = sizeof(ctx_in);
+  run_attr.test.ctx_in = reinterpret_cast<uint64_t>(&ctx_in);
+  run_attr.test.data_size_out = sizeof(data_out);
+  run_attr.test.data_out = reinterpret_cast<uint64_t>(data_out);
+  run_attr.test.ctx_size_out = sizeof(ctx_out);
+  run_attr.test.ctx_out = reinterpret_cast<uint64_t>(&ctx_out);
+
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), 0l);
+  EXPECT_EQ(run_attr.test.retval, 42u);
+  EXPECT_EQ(run_attr.test.data_size_out, sizeof(data_in));
+  EXPECT_EQ(run_attr.test.ctx_size_out, sizeof(ctx_out));
+
+  // Verify that omitting ctx_in while providing ctx_out still populates ctx_out.
+  run_attr.test.ctx_size_in = 0;
+  run_attr.test.ctx_in = 0;
+  run_attr.test.ctx_size_out = sizeof(ctx_out);
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), 0l);
+  EXPECT_EQ(run_attr.test.retval, 42u);
+  EXPECT_EQ(run_attr.test.ctx_size_out, sizeof(ctx_out));
+
+  // Verify that an undersized ctx_out buffer returns ENOSPC and updates ctx_size_out.
+  run_attr.test.ctx_size_out = 64;
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), -1l);
+  EXPECT_EQ(errno, ENOSPC);
+  EXPECT_EQ(run_attr.test.ctx_size_out, sizeof(ctx_out));
+
+  // Verify that an undersized data_out buffer returns ENOSPC and updates data_size_out.
+  run_attr.test.data_size_out = 64;
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), -1l);
+  EXPECT_EQ(errno, ENOSPC);
+  EXPECT_EQ(run_attr.test.data_size_out, sizeof(data_in));
+
+  // Verify that mismatched pointer and size fields return EINVAL.
+  run_attr.test.ctx_in = reinterpret_cast<uint64_t>(&ctx_in);
+  run_attr.test.ctx_size_in = 0;
+  EXPECT_EQ(syscall(__NR_bpf, BPF_PROG_TEST_RUN, &run_attr, sizeof(run_attr)), -1l);
+  EXPECT_EQ(errno, EINVAL);
+
+  close(prog_fd);
+}
+
+int bpf(int cmd, union bpf_attr* attr) { return (int)syscall(__NR_bpf, cmd, attr, sizeof(*attr)); }
+
+void TestMapCreationFail(uint32_t type, uint32_t key_size, uint32_t value_size,
+                         uint32_t max_entries, int expected_errno, uint32_t flags = 0) {
+  bpf_attr attr = {
+      .map_type = type,
+      .key_size = key_size,
+      .value_size = value_size,
+      .max_entries = max_entries,
+      .map_flags = flags,
+  };
+  int result = bpf(BPF_MAP_CREATE, &attr);
+  EXPECT_EQ(result, -1);
+  // TODO(https://fxbug.dev/317285180) don't skip on baseline
+  if (errno == EPERM) {
+    GTEST_SKIP() << "Permission denied.";
+  }
+  EXPECT_EQ(errno, expected_errno);
+}
+
+TEST(BpfTest, ArraySizeOverflow) {
+  TestMapCreationFail(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, INT_MAX / 8, ENOMEM);
+}
+
+TEST(BpfTest, ArraySizeZero) {
+  TestMapCreationFail(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, 0, EINVAL);
+}
+
+TEST(BpfTest, HashMapSizeZero) { TestMapCreationFail(BPF_MAP_TYPE_HASH, 1, 1024, 0, EINVAL); }
+
+TEST(BpfTest, HashMapZeroKeySize) { TestMapCreationFail(BPF_MAP_TYPE_HASH, 0, 1024, 10, EINVAL); }
+
+TEST(BpfTest, LpmTrieSizeOverflow) {
+  TestMapCreationFail(BPF_MAP_TYPE_LPM_TRIE, 8, UINT32_MAX, UINT32_MAX, EINVAL, BPF_F_NO_PREALLOC);
+  TestMapCreationFail(BPF_MAP_TYPE_LPM_TRIE, 5, 0xffffffd0, 0xfffffff8, EINVAL, BPF_F_NO_PREALLOC);
+}
+
+class BpfTestBase : public testing::Test {
+ protected:
+  void SetUp() override {
+    testing::Test::SetUp();
+
+    if (!test_helper::HasSysAdmin()) {
+      GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
+    }
+  }
+
+  fbl::unique_fd LoadProgram(const bpf_insn* program, size_t len, uint32_t prog_type,
+                             uint32_t expected_attach_type) {
+    char buffer[4096];
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_type = prog_type;
+    attr.expected_attach_type = expected_attach_type;
+    attr.insns = reinterpret_cast<uint64_t>(program);
+    attr.insn_cnt = static_cast<uint32_t>(len);
+    attr.license = reinterpret_cast<uint64_t>("N/A");
+    attr.log_buf = reinterpret_cast<uint64_t>(buffer);
+    attr.log_size = 4096;
+    attr.log_level = 1;
+
+    return fbl::unique_fd(SAFE_SYSCALL(bpf(BPF_PROG_LOAD, &attr)));
+  }
+
+  fbl::unique_fd TryLoadProgram(const bpf_insn* program, size_t len, uint32_t prog_type,
+                                uint32_t expected_attach_type) {
+    char buffer[4096];
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_type = prog_type;
+    attr.expected_attach_type = expected_attach_type;
+    attr.insns = reinterpret_cast<uint64_t>(program);
+    attr.insn_cnt = static_cast<uint32_t>(len);
+    attr.license = reinterpret_cast<uint64_t>("N/A");
+    attr.log_buf = reinterpret_cast<uint64_t>(buffer);
+    attr.log_size = 4096;
+    attr.log_level = 1;
+
+    return fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr));
+  }
+
+  fbl::unique_fd CreateMap(uint32_t type, uint32_t key_size, uint32_t value_size,
+                           uint32_t max_entries, uint32_t flags = 0) {
+    auto fd = TryCreateMap(type, key_size, value_size, max_entries, flags);
+    if (!fd.is_valid()) {
+      ADD_FAILURE() << " failed to create eBPF map: " << strerror(errno) << "(" << errno << ")";
+    }
+    return fd;
+  }
+
+  fbl::unique_fd TryCreateMap(uint32_t type, uint32_t key_size, uint32_t value_size,
+                              uint32_t max_entries, uint32_t flags = 0) {
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_type = type;
+    attr.key_size = key_size;
+    attr.value_size = value_size;
+    attr.max_entries = max_entries;
+    attr.map_flags = flags;
+
+    return fbl::unique_fd(bpf(BPF_MAP_CREATE, &attr));
+  }
+
+  int BpfGetMapId(const int fd) {
+    struct bpf_map_info info = {};
+    union bpf_attr attr = {.info = {
+                               .bpf_fd = static_cast<uint32_t>(fd),
+                               .info_len = sizeof(info),
+                               .info = reinterpret_cast<uint64_t>(&info),
+                           }};
+    int rv = bpf(BPF_OBJ_GET_INFO_BY_FD, &attr);
+    if (rv)
+      return rv;
+    if (attr.info.info_len < offsetof(bpf_map_info, id) + sizeof(info.id)) {
+      errno = EOPNOTSUPP;
+      return -1;
+    };
+    return info.id;
+  }
+
+  int BpfGetProgId(const int fd) {
+    struct bpf_prog_info info = {};
+    union bpf_attr attr = {.info = {
+                               .bpf_fd = static_cast<uint32_t>(fd),
+                               .info_len = sizeof(info),
+                               .info = reinterpret_cast<uint64_t>(&info),
+                           }};
+    int rv = bpf(BPF_OBJ_GET_INFO_BY_FD, &attr);
+    if (rv)
+      return rv;
+    if (attr.info.info_len < offsetof(bpf_prog_info, id) + sizeof(info.id)) {
+      errno = EOPNOTSUPP;
+      return -1;
+    };
+    return info.id;
+  }
+
+  // Configures `/proc/sys/kernel/unprivileged_bpf_disabled` for `disabled`, returning an RAII
+  // restore guard (empty if already disabled and locked at `1`), or `EPERM` when `!disabled` and
+  // locked at `1`.
+  fit::result<int, test_helper::ScopedSysctl> SetUnprivilegedBpfDisabled(bool disabled) {
+    constexpr char kPath[] = "/proc/sys/kernel/unprivileged_bpf_disabled";
+    auto res = test_helper::ScopedSysctl::Create(kPath, disabled ? "2" : "0");
+    if (res.is_error() && (res.error_value() == EPERM || res.error_value() == EACCES)) {
+      std::ifstream file(kPath);
+      int current_value = 0;
+      if ((file >> current_value) && current_value == 1) {
+        if (disabled) {
+          return fit::ok(test_helper::ScopedSysctl());
+        }
+        return fit::error(EPERM);
+      }
+    }
+    return res;
+  }
+};
+
+// Call fcntl syscall directly. It's used instead of `fcntl()` provided by libc
+// because `fcntl()` is not consistent between different versions of libc:
+//   - glibc expects `struct flock` in `fcntl(F_OFD_SETLK)`. Internally it
+//     converts the argument to `flock64` before calling the syscall.
+//   - bionic passes the argument to the syscall directly.
+// The syscall itself expects always expect `struct flock64`.
+int sys_fcntl(int fd, int op, void* arg) {
+  const int NR =
+#if defined(__LP64__)
+      __NR_fcntl;
+#else
+      __NR_fcntl64;
+#endif
+  return static_cast<int>(syscall(NR, fd, op, arg));
+}
+
+class BpfMapTest : public BpfTestBase {
+ protected:
+  static constexpr uint32_t kArrayMapValueSize = 1024;
+
+  void SetUp() override {
+    BpfTestBase::SetUp();
+
+    if (IsSkipped())
+      return;
+
+    array_fd_ = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), kArrayMapValueSize, 10);
+    map_fd_ = CreateMap(BPF_MAP_TYPE_HASH, sizeof(int), sizeof(int), 10);
+    ringbuf_fd_ = CreateMap(BPF_MAP_TYPE_RINGBUF, 0, 0, static_cast<uint32_t>(getpagesize()));
+
+    CheckMapInfo();
+  }
+
+  void CheckMapInfo() { CheckMapInfo(map_fd_.get()); }
+
+  void CheckMapInfo(int map_fd) {
+    struct bpf_map_info map_info;
+    bpf_attr attr = {
+        .info =
+            {
+                .bpf_fd = (unsigned)map_fd,
+                .info_len = sizeof(map_info),
+                .info = (uintptr_t)&map_info,
+            },
+    };
+    EXPECT_EQ(bpf(BPF_OBJ_GET_INFO_BY_FD, &attr), 0) << strerror(errno);
+    EXPECT_EQ(map_info.type, BPF_MAP_TYPE_HASH);
+    EXPECT_EQ(map_info.key_size, sizeof(int));
+    EXPECT_EQ(map_info.value_size, sizeof(int));
+    EXPECT_EQ(map_info.max_entries, 10u);
+    EXPECT_EQ(map_info.map_flags, 0u);
+  }
+
+  int TryPin(int fd, const char* pin_path) {
+    bpf_attr attr = {
+        .pathname = reinterpret_cast<uintptr_t>(pin_path),
+        .bpf_fd = static_cast<uint32_t>(fd),
+    };
+    return bpf(BPF_OBJ_PIN, &attr);
+  }
+
+  void Pin(int fd, const char* pin_path) {
+    unlink(pin_path);
+    ASSERT_EQ(TryPin(fd, pin_path), 0) << strerror(errno);
+  }
+
+  fbl::unique_fd BpfLock(fbl::unique_fd fd, short type) {
+    if (!fd.is_valid())
+      return fd;  // pass any errors straight through
+    int map_id = BpfGetMapId(fd.get());
+    if (map_id <= 0) {
+      EXPECT_GT(map_id, 0);
+      return fbl::unique_fd();
+    }
+
+    struct flock64 fl = {
+        .l_type = type,        // short: F_{RD,WR,UN}LCK
+        .l_whence = SEEK_SET,  // short: SEEK_{SET,CUR,END}
+        .l_start = map_id,     // off_t: start offset
+        .l_len = 1,            // off_t: number of bytes
+    };
+
+    int ret = sys_fcntl(fd.get(), F_OFD_SETLK, &fl);
+    if (ret != 0) {
+      fd.reset();
+    }
+    return fd;
+  }
+
+  fbl::unique_fd BpfFdGet(const char* pathname, uint32_t flag) {
+    bpf_attr attr = {
+        .pathname = reinterpret_cast<uint64_t>(pathname),
+        .file_flags = flag,
+    };
+    return fbl::unique_fd(bpf(BPF_OBJ_GET, &attr));
+  }
+
+  fbl::unique_fd MapRetrieveLocklessRW(const char* pathname) { return BpfFdGet(pathname, 0); }
+
+  fbl::unique_fd MapRetrieveExclusiveRW(const char* pathname) {
+    return BpfLock(MapRetrieveLocklessRW(pathname), F_WRLCK);
+  }
+
+  fbl::unique_fd MapRetrieveRW(const char* pathname) {
+    return BpfLock(MapRetrieveLocklessRW(pathname), F_RDLCK);
+  }
+
+  fbl::unique_fd MapRetrieveRO(const char* pathname) { return BpfFdGet(pathname, BPF_F_RDONLY); }
+
+  // WARNING: it's impossible to grab a shared (ie. read) lock on a write-only fd,
+  // so we instead choose to grab an exclusive (ie. write) lock.
+  fbl::unique_fd MapRetrieveWO(const char* pathname) {
+    return BpfLock(BpfFdGet(pathname, BPF_F_WRONLY), F_WRLCK);
+  }
+
+  // Run the given bpf program.
+  void Run(const bpf_insn* program, size_t len) {
+    fbl::unique_fd prog_fd = LoadProgram(program, len, BPF_PROG_TYPE_SOCKET_FILTER, 0);
+    test_helper::ScopedSocketPair sk(SOCK_DGRAM);
+    int fd = prog_fd.get();
+    SAFE_SYSCALL(setsockopt(sk[1].get(), SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(int)));
+    SAFE_SYSCALL(write(sk[0].get(), "", 1));
+  }
+
+  void WriteToRingBuffer(char v, uint32_t submit_flag = 0) {
+    // A bpf program that write a record in the ringbuffer.
+    bpf_insn program[] = {
+        // r1 <- ringbuf_fd_
+        BPF_LOAD_MAP(1, ringbuf_fd()),
+        // r2 <- 1
+        BPF_MOV_IMM(2, 1),
+        // r3 <- 0
+        BPF_MOV_IMM(3, 0),
+        // Call bpf_ringbuf_reserve
+        BPF_CALL_EXTERNAL(BPF_FUNC_ringbuf_reserve),
+        // r0 != 0 -> JMP 1
+        BPF_JNE_IMM(0, 0, 1),
+        // exit
+        BPF_RETURN(),
+        // *r0 = `v`
+        BPF_STORE_B(0, v),
+        // r1 <- r0,
+        BPF_MOV_REG(1, 0),
+        // r2 <- `submit_flag`,
+        BPF_MOV_IMM(2, submit_flag),
+        // Call bpf_ringbuf_submit
+        BPF_CALL_EXTERNAL(BPF_FUNC_ringbuf_submit),
+        // r0 <- 0,
+        BPF_MOV_IMM(0, 0),
+        // exit
+        BPF_RETURN(),
+    };
+    Run(program, sizeof(program) / sizeof(program[0]));
+  }
+
+  // Writes a new message with the specified `size`, which must be a multiple
+  // of 4. `v` is written throughout the message.
+  void WriteToRingBufferLarge(uint32_t v, size_t size, uint32_t submit_flag = 0) {
+    ASSERT_TRUE(size % 4 == 0);
+
+    // A bpf program that write a record in the ringbuffer.
+    bpf_insn program[] = {
+        // r1 <- ringbuf_fd_
+        BPF_LOAD_MAP(1, ringbuf_fd()),
+        // r2 <- `size`
+        BPF_MOV_IMM(2, size),
+        // r3 <- 0
+        BPF_MOV_IMM(3, 0),
+        // Call bpf_ringbuf_reserve
+        BPF_CALL_EXTERNAL(BPF_FUNC_ringbuf_reserve),
+        // r0 != 0 -> JMP 1
+        BPF_JNE_IMM(0, 0, 1),
+        // exit
+        BPF_RETURN(),
+        // r1 <- r0,
+        BPF_MOV_REG(1, 0),
+        // r2 <- r0,
+        BPF_MOV_REG(2, 0),
+        // r2 <- r2 + `size`
+        BPF_ADD_IMM(2, size),
+        // *r0 = `v`
+        BPF_STORE_W(0, v),
+        // r0 <- r0 + 4
+        BPF_ADD_IMM(0, 4),
+        // r0 < r2 -> JMP -3
+        BPF_JLT_REG(0, 2, -3),
+        // r2 <- `submit_flag`,
+        BPF_MOV_IMM(2, submit_flag),
+        // Call bpf_ringbuf_submit
+        BPF_CALL_EXTERNAL(BPF_FUNC_ringbuf_submit),
+        // r0 <- 0,
+        BPF_MOV_IMM(0, 0),
+        // exit
+        BPF_RETURN(),
+    };
+    Run(program, sizeof(program) / sizeof(program[0]));
+  }
+
+  void DiscardWriteToRingBuffer() {
+    // A bpf program that cancel a write the ringbuffer.
+    bpf_insn program[] = {
+        // r1 <- ringbuf_fd_
+        BPF_LOAD_MAP(1, ringbuf_fd()),
+        // r2 <- 1
+        BPF_MOV_IMM(2, 1),
+        // r3 <- 0
+        BPF_MOV_IMM(3, 0),
+        // Call bpf_ringbuf_reserve
+        BPF_CALL_EXTERNAL(BPF_FUNC_ringbuf_reserve),
+        // r0 != 0 -> JMP 1
+        BPF_JNE_IMM(0, 0, 1),
+        // exit
+        BPF_RETURN(),
+        // r1 <- r0,
+        BPF_MOV_REG(1, 0),
+        // r2 <- 0,
+        BPF_MOV_IMM(2, 0),
+        // Call bpf_ringbuf_discard
+        BPF_CALL_EXTERNAL(BPF_FUNC_ringbuf_discard),
+        // r0 <- 0,
+        BPF_MOV_IMM(0, 0),
+        // exit
+        BPF_RETURN(),
+    };
+    Run(program, sizeof(program) / sizeof(program[0]));
+  }
+
+  int array_fd() const { return array_fd_.get(); }
+  int map_fd() const { return map_fd_.get(); }
+  int ringbuf_fd() const { return ringbuf_fd_.get(); }
+
+ protected:
+  fbl::unique_fd array_fd_;
+  fbl::unique_fd map_fd_;
+  fbl::unique_fd ringbuf_fd_;
+};
+
+TEST_F(BpfMapTest, Map) {
+  const int NUM_VALUES = 2;
+
+  for (int i = 0; i < NUM_VALUES; ++i) {
+    int v = i + 1;
+    bpf_attr attr = {
+        .map_fd = (unsigned)map_fd(),
+        .key = (uintptr_t)(&i),
+        .value = (uintptr_t)(&v),
+    };
+    EXPECT_EQ(bpf(BPF_MAP_UPDATE_ELEM, &attr), 0) << strerror(errno);
+  }
+
+  std::vector<int> keys;
+  int next_key;
+  int* last_key = nullptr;
+  for (;;) {
+    bpf_attr attr = {
+        .map_fd = (unsigned)map_fd(),
+        .key = (uintptr_t)last_key,
+        .next_key = (uintptr_t)&next_key,
+    };
+    int err = bpf(BPF_MAP_GET_NEXT_KEY, &attr);
+    if (err < 0 && errno == ENOENT)
+      break;
+    ASSERT_GE(err, 0) << strerror(errno);
+    keys.push_back(next_key);
+    last_key = &next_key;
+  }
+  ASSERT_EQ(keys.size(), static_cast<size_t>(NUM_VALUES));
+
+  // Querying a non-existent key in a non-empty hash map returns the first key.
+  int missing_key = -1;
+  next_key = -1;
+  bpf_attr next_attr = {
+      .map_fd = static_cast<unsigned>(map_fd()),
+      .key = reinterpret_cast<uintptr_t>(&missing_key),
+      .next_key = reinterpret_cast<uintptr_t>(&next_key),
+  };
+  ASSERT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &next_attr), SyscallSucceeds());
+  EXPECT_EQ(next_key, keys[0]);
+
+  std::sort(keys.begin(), keys.end());
+  for (int i = 0; i < NUM_VALUES; ++i) {
+    EXPECT_EQ(keys[i], i);
+  }
+
+  for (int i = 0; i < NUM_VALUES; ++i) {
+    int v;
+    bpf_attr attr = {
+        .map_fd = (unsigned)map_fd(),
+        .key = (uintptr_t)(&i),
+        .value = (uintptr_t)(&v),
+    };
+    EXPECT_EQ(bpf(BPF_MAP_LOOKUP_ELEM, &attr), 0) << strerror(errno);
+    EXPECT_EQ(v, i + 1);
+  }
+
+  for (int i = 0; i < NUM_VALUES; ++i) {
+    bpf_attr attr = {
+        .map_fd = (unsigned)map_fd(),
+        .key = (uintptr_t)(&i),
+    };
+    EXPECT_EQ(bpf(BPF_MAP_DELETE_ELEM, &attr), 0) << strerror(errno);
+  }
+
+  for (int i = 0; i < NUM_VALUES; ++i) {
+    int v;
+    bpf_attr attr = {
+        .map_fd = (unsigned)map_fd(),
+        .key = (uintptr_t)(&i),
+        .value = (uintptr_t)(&v),
+    };
+    EXPECT_EQ(bpf(BPF_MAP_LOOKUP_ELEM, &attr), -1);
+    EXPECT_EQ(errno, ENOENT);
+  }
+
+  // Querying an empty hash map returns ENOENT both for nullptr and for a missing key.
+  next_attr.key = reinterpret_cast<uintptr_t>(&missing_key);
+  EXPECT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &next_attr), SyscallFailsWithErrno(ENOENT));
+  next_attr.key = 0;
+  EXPECT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &next_attr), SyscallFailsWithErrno(ENOENT));
+
+  CheckMapInfo();
+}
+
+TEST_F(BpfMapTest, ArrayGetNextKey) {
+  uint32_t key = 0;
+  uint32_t next_key = 42;
+
+  // A null key returns the first index (0).
+  bpf_attr attr = {
+      .map_fd = static_cast<unsigned>(array_fd()),
+      .key = 0,
+      .next_key = reinterpret_cast<uintptr_t>(&next_key),
+  };
+  EXPECT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &attr), SyscallSucceeds());
+  EXPECT_EQ(next_key, 0u);
+
+  // A valid non-final key returns key + 1.
+  key = 0;
+  attr.key = reinterpret_cast<uintptr_t>(&key);
+  EXPECT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &attr), SyscallSucceeds());
+  EXPECT_EQ(next_key, 1u);
+
+  // The last key (max_entries - 1 = 9) fails with ENOENT.
+  key = 9;
+  EXPECT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &attr), SyscallFailsWithErrno(ENOENT));
+
+  // Out-of-bounds keys (not found in the array map), including UINT32_MAX, return the first
+  // element's key (0) without overflowing.
+  key = 10;
+  next_key = 42;
+  EXPECT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &attr), SyscallSucceeds());
+  EXPECT_EQ(next_key, 0u);
+
+  key = UINT32_MAX;
+  next_key = 42;
+  EXPECT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &attr), SyscallSucceeds());
+  EXPECT_EQ(next_key, 0u);
+}
+
+TEST_F(BpfMapTest, MapWriteOnly) {
+  auto map = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), sizeof(int), 10, BPF_F_WRONLY);
+  uint32_t x = 0;
+  bpf_attr attr = {
+      .map_fd = (unsigned)map.get(),
+      .key = (uintptr_t)(&x),
+      .value = (uintptr_t)(&x),
+  };
+  EXPECT_EQ(bpf(BPF_MAP_UPDATE_ELEM, &attr), 0) << strerror(errno);
+
+  // Lookup and GetNextKey should fail.
+  EXPECT_EQ(bpf(BPF_MAP_LOOKUP_ELEM, &attr), -1);
+  EXPECT_EQ(errno, EPERM);
+
+  uint32_t next_key = 0;
+  attr = {
+      .map_fd = (unsigned)map.get(),
+      .key = 0,
+      .next_key = (uintptr_t)&next_key,
+  };
+  EXPECT_EQ(bpf(BPF_MAP_GET_NEXT_KEY, &attr), -1);
+  EXPECT_EQ(errno, EPERM);
+}
+
+TEST_F(BpfMapTest, MapReadOnly) {
+  auto map = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), sizeof(int), 10, BPF_F_RDONLY);
+  uint32_t x = 0;
+  bpf_attr attr = {
+      .map_fd = (unsigned)map.get(),
+      .key = (uintptr_t)(&x),
+      .value = (uintptr_t)(&x),
+  };
+
+  // Update and Delete should fail.
+  EXPECT_EQ(bpf(BPF_MAP_UPDATE_ELEM, &attr), -1);
+  EXPECT_EQ(errno, EPERM);
+
+  EXPECT_EQ(bpf(BPF_MAP_DELETE_ELEM, &attr), -1);
+  EXPECT_EQ(errno, EPERM);
+
+  // Lookups should still succeed.
+  EXPECT_EQ(bpf(BPF_MAP_LOOKUP_ELEM, &attr), 0);
+}
+
+TEST_F(BpfMapTest, PinMap) {
+  const char* pin_path = "/sys/fs/bpf/foo";
+  unlink(pin_path);
+
+  Pin(map_fd(), pin_path);
+  EXPECT_EQ(access(pin_path, F_OK), 0) << strerror(errno);
+
+  struct statx statx1;
+  ASSERT_EQ(statx(AT_FDCWD, pin_path, 0, STATX_ATIME, &statx1), 0) << strerror(errno);
+
+  // Close the map fd.
+  map_fd_.reset();
+
+  // Sleep a bit to allow the atime to change.
+  usleep(10000);
+
+  union bpf_attr attr = {.pathname = (uintptr_t)pin_path};
+  fbl::unique_fd pinned_map_fd(bpf(BPF_OBJ_GET, &attr));
+  ASSERT_TRUE(pinned_map_fd.is_valid()) << strerror(errno);
+  CheckMapInfo(pinned_map_fd.get());
+
+  // The atime should have changed.
+  struct statx statx2;
+  ASSERT_EQ(statx(AT_FDCWD, pin_path, 0, STATX_ATIME, &statx2), 0) << strerror(errno);
+  EXPECT_TRUE(statx1.stx_atime.tv_sec < statx2.stx_atime.tv_sec ||
+              (statx1.stx_atime.tv_sec == statx2.stx_atime.tv_sec &&
+               statx1.stx_atime.tv_nsec < statx2.stx_atime.tv_nsec));
+  EXPECT_EQ(unlink(pin_path), 0) << strerror(errno);
+}
+
+TEST_F(BpfMapTest, FreezeMap) {
+  // 1. Write an initial value to the map.
+  int key = 0;
+  std::vector<char> value(kArrayMapValueSize, 'A');
+  bpf_attr attr = {
+      .map_fd = static_cast<unsigned>(array_fd()),
+      .key = reinterpret_cast<uintptr_t>(&key),
+      .value = reinterpret_cast<uintptr_t>(value.data()),
+  };
+  EXPECT_EQ(bpf(BPF_MAP_UPDATE_ELEM, &attr), 0) << strerror(errno);
+
+  // 2. Freeze the map.
+  attr = {.map_fd = static_cast<unsigned>(array_fd())};
+  EXPECT_EQ(bpf(BPF_MAP_FREEZE, &attr), 0) << strerror(errno);
+
+  // 3. Attempt to write to the map again (this should fail).
+  std::vector<char> new_value(kArrayMapValueSize, 'B');
+  attr = {
+      .map_fd = static_cast<unsigned>(array_fd()),
+      .key = reinterpret_cast<uintptr_t>(&key),
+      .value = reinterpret_cast<uintptr_t>(new_value.data()),
+  };
+  EXPECT_EQ(bpf(BPF_MAP_UPDATE_ELEM, &attr), -1);
+  EXPECT_EQ(errno, EPERM);
+
+  // 4. Read the value back to confirm it wasn't changed.
+  std::vector<char> read_value(kArrayMapValueSize, 0);
+  attr = {
+      .map_fd = static_cast<unsigned>(array_fd()),
+      .key = reinterpret_cast<uintptr_t>(&key),
+      .value = reinterpret_cast<uintptr_t>(read_value.data()),
+  };
+  EXPECT_EQ(bpf(BPF_MAP_LOOKUP_ELEM, &attr), 0) << strerror(errno);
+  EXPECT_EQ(value, read_value);
+}
+
+TEST_F(BpfMapTest, FreezeMmapInteraction) {
+  // Create a mappable array map.
+  bpf_attr attr = {
+      .map_type = BPF_MAP_TYPE_ARRAY,
+      .key_size = sizeof(int),
+      .value_size = static_cast<uint32_t>(getpagesize()),
+      .max_entries = 1,
+      .map_flags = BPF_F_MMAPABLE,
+  };
+  fbl::unique_fd mappable_map_fd(SAFE_SYSCALL_SKIP_ON_EPERM(bpf(BPF_MAP_CREATE, &attr)));
+  ASSERT_TRUE(mappable_map_fd.is_valid());
+
+  // 1. Mmap the map, then try to freeze it. Should fail with EBUSY.
+  {
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, mappable_map_fd.get(), 0));
+
+    attr = {.map_fd = static_cast<unsigned>(mappable_map_fd.get())};
+    EXPECT_EQ(bpf(BPF_MAP_FREEZE, &attr), -1);
+    EXPECT_EQ(errno, EBUSY);
+  }
+
+  // 2. Now that it is unmapped, freezing should succeed.
+  EXPECT_EQ(bpf(BPF_MAP_FREEZE, &attr), 0) << strerror(errno);
+
+  // 3. Try to mmap the frozen map. Should fail with EPERM.
+  auto mmap_rw_result = test_helper::ScopedMMap::MMap(
+      nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, mappable_map_fd.get(), 0);
+  ASSERT_TRUE(mmap_rw_result.is_error());
+  EXPECT_EQ(mmap_rw_result.error_value(), EPERM);
+
+  // Read-only mmap on a frozen map should succeed, and upgrading to PROT_WRITE should fail.
+  auto mmap_ro_result = test_helper::ScopedMMap::MMap(nullptr, getpagesize(), PROT_READ, MAP_SHARED,
+                                                      mappable_map_fd.get(), 0);
+  ASSERT_TRUE(mmap_ro_result.is_ok()) << strerror(mmap_ro_result.error_value());
+  EXPECT_EQ(mprotect(mmap_ro_result->mapping(), getpagesize(), PROT_READ | PROT_WRITE), -1);
+  EXPECT_EQ(errno, EACCES);
+}
+
+TEST_F(BpfMapTest, LockTest) {
+  const char* m1 = "/sys/fs/bpf/array";
+  const char* m2 = "/sys/fs/bpf/map";
+
+  Pin(array_fd(), m1);
+  Pin(map_fd(), m2);
+
+  fbl::unique_fd fd0 = MapRetrieveExclusiveRW(m1);
+  ASSERT_TRUE(fd0.is_valid());
+  fbl::unique_fd fd1 = MapRetrieveExclusiveRW(m2);
+  ASSERT_TRUE(fd1.is_valid());  // no conflict with fd0
+  fbl::unique_fd fd2 = MapRetrieveExclusiveRW(m2);
+  ASSERT_FALSE(fd2.is_valid());  // busy due to fd1
+  fbl::unique_fd fd3 = MapRetrieveRO(m2);
+  ASSERT_TRUE(fd3.is_valid());  // no lock taken
+  fbl::unique_fd fd4 = MapRetrieveRW(m2);
+  ASSERT_FALSE(fd4.is_valid());  // busy due to fd1
+  fd1.reset();                   // releases exclusive lock
+  fbl::unique_fd fd5 = MapRetrieveRO(m2);
+  ASSERT_TRUE(fd5.is_valid());  // no lock taken
+  fbl::unique_fd fd6 = MapRetrieveRW(m2);
+  ASSERT_TRUE(fd6.is_valid());  // now ok
+  fbl::unique_fd fd7 = MapRetrieveRO(m2);
+  ASSERT_TRUE(fd7.is_valid());  // no lock taken
+  fbl::unique_fd fd8 = MapRetrieveExclusiveRW(m2);
+  ASSERT_FALSE(fd8.is_valid());  // busy due to fd6
+}
+
+// Verify BPF_GET_OBJ behavior on a regular file.
+TEST_F(BpfMapTest, GetObjFile) {
+  test_helper::ScopedTempDir temp_dir;
+  std::string file_name = temp_dir.path() + "/file";
+  {
+    std::ofstream file(file_name);
+    file << "test";
+    ASSERT_TRUE(file.is_open());
+  }
+
+  fbl::unique_fd file_fd(BpfFdGet(file_name.c_str(), BPF_F_RDONLY));
+  ASSERT_FALSE(file_fd.is_valid());
+  EXPECT_EQ(errno, EPERM);
+}
+
+// Verify that BPF_OBJ_GET checks file permissions.
+TEST_F(BpfMapTest, PinAccessCheck) {
+  const char* array_path = "/sys/fs/bpf/array_access";
+  Pin(array_fd(), array_path);
+
+  const uid_t TEST_UID = 32;
+
+  EXPECT_EQ(chmod(array_path, 0770), 0) << strerror(errno);
+  EXPECT_EQ(chown(array_path, TEST_UID, TEST_UID), 0) << strerror(errno);
+
+  EXPECT_EQ(setegid(TEST_UID), 0) << strerror(errno);
+  EXPECT_EQ(seteuid(TEST_UID), 0) << strerror(errno);
+
+  fbl::unique_fd map_fd(BpfFdGet(array_path, BPF_F_RDONLY));
+  EXPECT_TRUE(map_fd.is_valid()) << strerror(errno);
+
+  // Reset permissions and try opening the same file again. It should fail.
+  EXPECT_EQ(chmod(array_path, 0), 0) << strerror(errno);
+  map_fd = fbl::unique_fd(BpfFdGet(array_path, BPF_F_RDONLY));
+  EXPECT_FALSE(map_fd.is_valid());
+
+  // Restore original uid.
+  EXPECT_EQ(setresuid(0, 0, 0), 0) << strerror(errno);
+  EXPECT_EQ(setresgid(0, 0, 0), 0) << strerror(errno);
+}
+
+TEST_F(BpfMapTest, ArrayEpoll) {
+  fbl::unique_fd epollfd(SAFE_SYSCALL(epoll_create(1)));
+
+  struct epoll_event ev;
+  ev.events = EPOLLIN | EPOLLET;
+
+  SAFE_SYSCALL(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, array_fd(), &ev));
+  ASSERT_EQ(epoll_wait(epollfd.get(), &ev, 1, 0), 1);
+  ASSERT_EQ(ev.events, EPOLLERR);
+}
+
+TEST_F(BpfMapTest, ArraySelect) {
+  {
+    fd_set readfds = {};
+    fd_set writefds = {};
+    FD_SET(array_fd(), &readfds);
+    ASSERT_EQ(select(FD_SETSIZE, &readfds, &writefds, nullptr, nullptr), 1);
+    ASSERT_TRUE(FD_ISSET(array_fd(), &readfds));
+    ASSERT_FALSE(FD_ISSET(array_fd(), &writefds));
+  }
+
+  {
+    fd_set readfds = {};
+    fd_set writefds = {};
+    FD_SET(array_fd(), &readfds);
+    FD_SET(array_fd(), &writefds);
+    ASSERT_EQ(select(FD_SETSIZE, &readfds, &writefds, nullptr, nullptr), 2);
+    ASSERT_TRUE(FD_ISSET(array_fd(), &readfds));
+    ASSERT_TRUE(FD_ISSET(array_fd(), &writefds));
+  }
+}
+
+TEST_F(BpfMapTest, HashMapEpoll) {
+  fbl::unique_fd epollfd(SAFE_SYSCALL(epoll_create(1)));
+
+  struct epoll_event ev;
+  ev.events = EPOLLIN | EPOLLET;
+
+  SAFE_SYSCALL(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, map_fd(), &ev));
+  ASSERT_EQ(epoll_wait(epollfd.get(), &ev, 1, 0), 1);
+  ASSERT_EQ(ev.events, EPOLLERR);
+}
+
+TEST_F(BpfMapTest, MMapRingBufTest) {
+  // Can map the first page of the ringbuffer R/W
+  ASSERT_THAT(test_helper::ScopedMMap::MMap(nullptr, getpagesize(), PROT_READ | PROT_WRITE,
+                                            MAP_SHARED, ringbuf_fd(), 0),
+              SyscallResultIsOk());
+  // Cannot mmap the second page of the ringbuffer R/W
+  auto mmap_2nd_page_rw_result = test_helper::ScopedMMap::MMap(
+      nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, ringbuf_fd(), getpagesize());
+  ASSERT_THAT(mmap_2nd_page_rw_result, SyscallResultIsErrno(EPERM));
+  // Cannot mmap the 3rd or 4th page of the ringbuffer R/W
+  auto mmap_3rd_page_rw_result = test_helper::ScopedMMap::MMap(
+      nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, ringbuf_fd(), 2 * getpagesize());
+  ASSERT_THAT(mmap_3rd_page_rw_result, SyscallResultIsErrno(EPERM));
+  // Cannot mmap multiple pages starting from 0 R/W
+  auto mmap_2_pages_rw_result = test_helper::ScopedMMap::MMap(
+      nullptr, 2 * getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, ringbuf_fd(), 0);
+  ASSERT_THAT(mmap_2_pages_rw_result, SyscallResultIsErrno(EPERM));
+
+  // Can mmap the second page, 3rd and 4th page RO
+  for (int i = 0; i < 3; ++i) {
+    auto mmap_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, getpagesize(), PROT_READ, MAP_SHARED, ringbuf_fd(), (i + 1) * getpagesize()));
+    // Cannot elevate permissions of read-only pages to R/W with mprotect
+    EXPECT_EQ(mprotect(mmap_ro.mapping(), getpagesize(), PROT_READ | PROT_WRITE), -1);
+    EXPECT_EQ(errno, EACCES);
+  }
+
+  // The full ringbuffer (consumer + producer + double-mapped data pages) can be
+  // mapped read-only. mprotect(PROT_WRITE) is rejected  with EACCES for the
+  // entire mapping as well as for individual pages, including page 0.
+  auto mmap_4_pages_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 4 * getpagesize(), PROT_READ, MAP_SHARED, ringbuf_fd(), 0));
+  EXPECT_EQ(mprotect(mmap_4_pages_ro.mapping(), getpagesize(), PROT_READ | PROT_WRITE), -1);
+  EXPECT_EQ(errno, EACCES);
+  EXPECT_EQ(mprotect(mmap_4_pages_ro.mapping(), 4 * getpagesize(), PROT_READ | PROT_WRITE), -1);
+  EXPECT_EQ(errno, EACCES);
+
+  // If page 0 is mapped as RO from the start, it cannot be elevated to RW via mprotect.
+  auto mmap_page0_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, getpagesize(), PROT_READ, MAP_SHARED, ringbuf_fd(), 0));
+  EXPECT_EQ(mprotect(mmap_page0_ro.mapping(), getpagesize(), PROT_READ | PROT_WRITE), -1);
+  EXPECT_EQ(errno, EACCES);
+  // Cannot mmap 5 pages.
+  auto mmap_5_pages_ro_result = test_helper::ScopedMMap::MMap(nullptr, 5 * getpagesize(), PROT_READ,
+                                                              MAP_SHARED, ringbuf_fd(), 0);
+  ASSERT_THAT(mmap_5_pages_ro_result, SyscallResultIsErrno(EINVAL));
+}
+
+TEST_F(BpfMapTest, MMapRingBufMremapNoWriteEscalation) {
+  // 1. Map the consumer page (offset 0, 1 page) with PROT_READ | PROT_WRITE.
+  auto consumer_mmap = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, ringbuf_fd(), 0));
+
+  // 2. Also map the full ring buffer read-only to observe the producer position.
+  auto ro_mmap = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 4 * getpagesize(), PROT_READ, MAP_SHARED, ringbuf_fd(), 0));
+
+  // 3. Attempt to mremap the consumer page to grow across the producer page.
+  // In Linux and Starnix, expanding a DONT_EXPAND mapping fails with EFAULT.
+  void* remapped =
+      mremap(consumer_mmap.mapping(), getpagesize(), 2 * getpagesize(), MREMAP_MAYMOVE);
+  EXPECT_EQ(remapped, MAP_FAILED);
+  EXPECT_EQ(errno, EFAULT);
+
+  // Ensure producer position was not corrupted.
+  std::atomic<unsigned long>* producer_pos = reinterpret_cast<std::atomic<unsigned long>*>(
+      reinterpret_cast<uintptr_t>(ro_mmap.mapping()) + getpagesize());
+  EXPECT_EQ(producer_pos->load(std::memory_order_acquire), 0u);
+}
+
+TEST_F(BpfMapTest, MMapArrayMremapFails) {
+  bpf_attr attr = {
+      .map_type = BPF_MAP_TYPE_ARRAY,
+      .key_size = sizeof(int),
+      .value_size = static_cast<uint32_t>(getpagesize()),
+      .max_entries = 1,
+      .map_flags = BPF_F_MMAPABLE,
+  };
+  fbl::unique_fd mappable_map_fd(SAFE_SYSCALL_SKIP_ON_EPERM(bpf(BPF_MAP_CREATE, &attr)));
+  ASSERT_TRUE(mappable_map_fd.is_valid());
+
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, mappable_map_fd.get(), 0));
+
+  // Attempt to mremap the array map mapping to grow.
+  // In Linux and Starnix, expanding a DONT_EXPAND mapping fails with EFAULT.
+  void* remapped = mremap(mapping.mapping(), getpagesize(), 2 * getpagesize(), MREMAP_MAYMOVE);
+  EXPECT_EQ(remapped, MAP_FAILED);
+  EXPECT_EQ(errno, EFAULT);
+}
+
+TEST_F(BpfMapTest, WriteRingBufTest) {
+  auto pagewr = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, ringbuf_fd(), 0));
+  auto pagero = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 3 * getpagesize(), PROT_READ, MAP_SHARED, ringbuf_fd(), getpagesize()));
+  std::atomic<unsigned long>* consumer_pos =
+      static_cast<std::atomic<unsigned long>*>(pagewr.mapping());
+  std::atomic<unsigned long>* producer_pos =
+      static_cast<std::atomic<unsigned long>*>(pagero.mapping());
+  uint8_t* data = static_cast<uint8_t*>(pagero.mapping()) + getpagesize();
+  ASSERT_EQ(0u, consumer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(0u, producer_pos->load(std::memory_order_acquire));
+
+  WriteToRingBuffer(42);
+
+  ASSERT_EQ(0u, consumer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(16u, producer_pos->load(std::memory_order_acquire));
+
+  uint32_t record_length = *reinterpret_cast<uint32_t*>(data);
+  ASSERT_EQ(0u, record_length & BPF_RINGBUF_BUSY_BIT);
+  ASSERT_EQ(0u, record_length & BPF_RINGBUF_DISCARD_BIT);
+  ASSERT_EQ(1u, record_length);
+
+  uint32_t page_offset = *reinterpret_cast<uint32_t*>(data + 4);
+  ASSERT_EQ(3u, page_offset);
+
+  uint8_t record_value = *(data + 8);
+  ASSERT_EQ(42u, record_value);
+
+  DiscardWriteToRingBuffer();
+
+  ASSERT_EQ(0u, consumer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(32u, producer_pos->load(std::memory_order_acquire));
+
+  record_length = *reinterpret_cast<uint32_t*>(data + 16);
+  ASSERT_EQ(0u, record_length & BPF_RINGBUF_BUSY_BIT);
+  ASSERT_EQ(BPF_RINGBUF_DISCARD_BIT, record_length & BPF_RINGBUF_DISCARD_BIT);
+}
+
+TEST_F(BpfMapTest, IdenticalPagesRingBufTest) {
+  // Map the last 2 pages, and check that they are the same after some operations on the buffer.
+  auto pages = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 2 * getpagesize(), PROT_READ, MAP_SHARED, ringbuf_fd(), 2 * getpagesize()));
+
+  uint8_t* page1 = static_cast<uint8_t*>(pages.mapping());
+  uint8_t* page2 = page1 + getpagesize();
+
+  // Check that the pages are equal after creating the buffer.
+  ASSERT_EQ(memcmp(page1, page2, getpagesize()), 0);
+
+  for (size_t i = 0; i < 256; ++i) {
+    WriteToRingBuffer(static_cast<uint8_t>(i));
+  }
+
+  // Check that they are still equals after some operations.
+  ASSERT_EQ(memcmp(page1, page2, getpagesize()), 0);
+}
+
+TEST_F(BpfMapTest, RingBufferWrapAround) {
+  auto pagewr = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, ringbuf_fd(), 0));
+  auto pagero = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 3 * getpagesize(), PROT_READ, MAP_SHARED, ringbuf_fd(), getpagesize()));
+  std::atomic<uint32_t>* consumer_pos = static_cast<std::atomic<uint32_t>*>(pagewr.mapping());
+  std::atomic<uint32_t>* producer_pos = static_cast<std::atomic<uint32_t>*>(pagero.mapping());
+  uint8_t* data = static_cast<uint8_t*>(pagero.mapping()) + getpagesize();
+  ASSERT_EQ(0u, consumer_pos->load(std::memory_order_acquire));
+  ASSERT_EQ(0u, producer_pos->load(std::memory_order_acquire));
+
+  struct TestMessage {
+    size_t size;
+    uint32_t value;
+  } messages[] = {
+      {
+          .size = 3016,
+          .value = 0x6143abcd,
+      },
+      // Wrap-around in the middle of the message blob.
+      {
+          .size = 2072,
+          .value = 0xc23414f2,
+      },
+      {
+          .size = 3072,
+          .value = 0x12345678,
+      },
+      // Wrap-around at the edge between message header and the message itself
+      // (8 + 3016 + 8 + 2072 + 8 + 3072 + 8 = 8192).
+      {
+          .size = 128,
+          .value = 0xdeadbeef,
+      },
+  };
+
+  for (const auto& message : messages) {
+    // Queue a message.
+    WriteToRingBufferLarge(message.value, message.size);
+    uint32_t* msg_ptr =
+        reinterpret_cast<uint32_t*>(data + (consumer_pos->load() + 8) % getpagesize());
+    for (size_t i = 0; i < message.size / 4; ++i) {
+      ASSERT_EQ(msg_ptr[i], message.value);
+    }
+    // Consume the message.
+    uint32_t pos = producer_pos->load(std::memory_order_acquire);
+    consumer_pos->store(pos, std::memory_order_release);
+  }
+}
+
+TEST_F(BpfMapTest, NotificationsRingBufTest) {
+  auto pagewr = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, ringbuf_fd(), 0));
+  auto pagero = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 3 * getpagesize(), PROT_READ, MAP_SHARED, ringbuf_fd(), getpagesize()));
+  std::atomic<unsigned long>* consumer_pos =
+      static_cast<std::atomic<unsigned long>*>(pagewr.mapping());
+  std::atomic<unsigned long>* producer_pos =
+      static_cast<std::atomic<unsigned long>*>(pagero.mapping());
+
+  fbl::unique_fd epollfd(SAFE_SYSCALL(epoll_create(1)));
+
+  struct epoll_event ev;
+  ev.events = EPOLLIN | EPOLLET;
+
+  SAFE_SYSCALL(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, ringbuf_fd(), &ev));
+
+  // First wait should return no result.
+  ASSERT_EQ(0, epoll_wait(epollfd.get(), &ev, 1, 0));
+
+  // After a normal write, epoll should return an event.
+  WriteToRingBuffer(42);
+  ASSERT_EQ(1, epoll_wait(epollfd.get(), &ev, 1, 0));
+
+  // But only once, as this is edge triggered.
+  ASSERT_EQ(0, epoll_wait(epollfd.get(), &ev, 1, 0));
+
+  // A new write will not trigger an event, as the reader is late.
+  WriteToRingBuffer(42);
+  ASSERT_EQ(0, epoll_wait(epollfd.get(), &ev, 1, 0));
+
+  // Unless the event is forced through flags
+  WriteToRingBuffer(42, BPF_RB_FORCE_WAKEUP);
+  ASSERT_EQ(1, epoll_wait(epollfd.get(), &ev, 1, 0));
+
+  // Let's catch up.
+  consumer_pos->store(producer_pos->load(std::memory_order_acquire), std::memory_order_release);
+
+  // Execute a write, preventing an event to run.
+  WriteToRingBuffer(42, BPF_RB_NO_WAKEUP);
+  ASSERT_EQ(0, epoll_wait(epollfd.get(), &ev, 1, 0));
+
+  // A normal write will now not send an event because the client has not caught
+  // up.
+  WriteToRingBuffer(42);
+  ASSERT_EQ(0, epoll_wait(epollfd.get(), &ev, 1, 0));
+
+  // Let's catch up again.
+  consumer_pos->store(producer_pos->load(std::memory_order_acquire), std::memory_order_release);
+
+  // A normal write will now send an event.
+  WriteToRingBuffer(42);
+  EXPECT_EQ(1, epoll_wait(epollfd.get(), &ev, 1, 0));
+}
+
+TEST_F(BpfMapTest, LpmTrieNoFlag) {
+  // LPM trie creation without `BPF_F_NO_PREALLOC` should fail.
+  auto fd = TryCreateMap(BPF_MAP_TYPE_LPM_TRIE, 20, 4, 10, 0);
+  EXPECT_FALSE(fd.is_valid());
+  EXPECT_EQ(errno, EINVAL);
+}
+
+TEST_F(BpfMapTest, LpmTrie) {
+  struct LpmKey {
+    uint32_t prefix_len;
+    uint32_t data;
+  };
+  fbl::unique_fd trie_fd =
+      CreateMap(BPF_MAP_TYPE_LPM_TRIE, sizeof(LpmKey), sizeof(uint32_t), 10, BPF_F_NO_PREALLOC);
+
+  struct KeyValue {
+    LpmKey key;
+    uint32_t value;
+  };
+
+  KeyValue entries[3] = {
+      {
+          .key =
+              {
+                  .prefix_len = 8,
+                  .data = 0x0000000a,
+              },
+          .value = 1,
+      },
+      {
+          .key =
+              {
+                  .prefix_len = 24,
+                  .data = 0x000a000a,
+              },
+          .value = 2,
+      },
+
+      {
+          .key =
+              {
+                  .prefix_len = 32,
+                  .data = 0x7b0a000a,
+              },
+          .value = 3,
+      },
+  };
+
+  for (const auto& entry : entries) {
+    bpf_attr attr = {
+        .map_fd = (unsigned)trie_fd.get(),
+        .key = (uintptr_t)(&entry.key),
+        .value = (uintptr_t)(&entry.value),
+    };
+    EXPECT_EQ(bpf(BPF_MAP_UPDATE_ELEM, &attr), 0) << strerror(errno);
+  }
+
+  KeyValue tests[3] = {
+      {
+          .key =
+              {
+                  .prefix_len = 32,
+                  .data = 0x7b0a000a,
+              },
+          .value = 3,
+      },
+      {
+          .key =
+              {
+                  .prefix_len = 32,
+                  .data = 0xc80a000a,
+              },
+          .value = 2,
+      },
+      {
+          .key =
+              {
+                  .prefix_len = 32,
+                  .data = 0x01000c0a,
+              },
+          .value = 1,
+      },
+  };
+
+  for (const auto& test : tests) {
+    uint32_t value;
+    bpf_attr attr = {
+        .map_fd = (unsigned)trie_fd.get(),
+        .key = (uintptr_t)(&test.key),
+        .value = (uintptr_t)(&value),
+    };
+    EXPECT_EQ(bpf(BPF_MAP_LOOKUP_ELEM, &attr), 0) << strerror(errno);
+    EXPECT_EQ(value, test.value);
+  }
+}
+
+TEST_F(BpfMapTest, CannotUpdatePinnedMapWithReadOnlyFd) {
+  const char* pin_path = "/sys/fs/bpf/my_map_perms";
+
+  // Pin the array map that was created during test setup.
+  Pin(array_fd(), pin_path);
+
+  // Get a read-only file descriptor for the pinned map via BPF_OBJ_GET using the BPF_F_RDONLY flag.
+  fbl::unique_fd ro_map_fd = MapRetrieveRO(pin_path);
+  ASSERT_TRUE(ro_map_fd.is_valid());
+
+  // Try to update an element in the map using the read-only file descriptor. This should fail with
+  // EPERM.
+  uint32_t key = 0;
+  uint32_t value = 42;
+  union bpf_attr update_attr = {};
+  update_attr.map_fd = static_cast<uint32_t>(ro_map_fd.get());
+  update_attr.key = reinterpret_cast<uint64_t>(&key);
+  update_attr.value = reinterpret_cast<uint64_t>(&value);
+  update_attr.flags = BPF_ANY;
+
+  EXPECT_THAT(bpf(BPF_MAP_UPDATE_ELEM, &update_attr), SyscallFailsWithErrno(EPERM));
+
+  // Clean up.
+  EXPECT_THAT(unlink(pin_path), SyscallSucceeds());
+}
+
+TEST_F(BpfMapTest, CannotLookUpPinnedMapWithWriteOnlyFd) {
+  const char* pin_path = "/sys/fs/bpf/my_map_perms";
+
+  // Pin the array map that was created during test setup.
+  Pin(array_fd(), pin_path);
+
+  // Get a write-only file descriptor for the pinned map via BPF_OBJ_GET using the BPF_F_WRONLY
+  // flag.
+  fbl::unique_fd wo_map_fd = BpfFdGet(pin_path, BPF_F_WRONLY);
+  ASSERT_TRUE(wo_map_fd.is_valid());
+
+  // Try to look up an element in the map using the write-only file descriptor. This should fail
+  // with EPERM.
+  uint32_t key = 0;
+  std::vector<uint8_t> value(kArrayMapValueSize);
+  union bpf_attr lookup_attr = {};
+  lookup_attr.map_fd = static_cast<uint32_t>(wo_map_fd.get());
+  lookup_attr.key = reinterpret_cast<uint64_t>(&key);
+  lookup_attr.value = reinterpret_cast<uint64_t>(value.data());
+
+  EXPECT_THAT(bpf(BPF_MAP_LOOKUP_ELEM, &lookup_attr), SyscallFailsWithErrno(EPERM));
+
+  // Clean up.
+  EXPECT_THAT(unlink(pin_path), SyscallSucceeds());
+}
+
+TEST_F(BpfMapTest, ObjGetInfoByFdOnlyWritesRequestedSize) {
+  // Allocate two pages, and make the second page inaccessible to catch out-of-bounds writes.
+  size_t page_size = getpagesize();
+  void* mem = mmap(NULL, page_size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mem, MAP_FAILED);
+  ASSERT_EQ(mprotect((char*)mem + page_size, page_size, PROT_NONE), 0);
+
+  // Create a user struct with byte size 8, smaller than the full info struct.
+  // Place it at the very end of the first page.
+  struct my_bpf_attr {
+    uint32_t bpf_fd;
+    uint32_t info_len;
+  } __attribute__((aligned(8)));
+
+  if (sizeof(struct my_bpf_attr) >= sizeof(((union bpf_attr*)0)->info)) {
+    GTEST_SKIP() << "my_bpf_attr must be smaller than the full info struct to test overflow";
+  }
+
+  struct my_bpf_attr* info_attr =
+      (struct my_bpf_attr*)((char*)mem + page_size - sizeof(struct my_bpf_attr));
+  info_attr->bpf_fd = static_cast<uint32_t>(array_fd());
+  info_attr->info_len = 0;  // Don't need to provide an info buffer
+
+  // Call BPF_OBJ_GET_INFO_BY_FD with size 8. Since the struct is placed at the end of the
+  // first page and the second page is inaccessible, any access beyond the requested 8 bytes will
+  // cause a fault.
+  int ret = static_cast<int>(
+      syscall(SYS_bpf, BPF_OBJ_GET_INFO_BY_FD, info_attr, sizeof(struct my_bpf_attr)));
+
+  EXPECT_THAT(ret, SyscallSucceeds())
+      << "BPF_OBJ_GET_INFO_BY_FD accessed memory beyond the requested size";
+
+  munmap(mem, page_size * 2);
+}
+
+TEST_F(BpfTestBase, DivByZeroConstant) {
+  const uint8_t kDivByZeroCodes[] = {
+      BPF_ALU | BPF_DIV | BPF_K,
+      BPF_ALU64 | BPF_DIV | BPF_K,
+  };
+  for (uint8_t code : kDivByZeroCodes) {
+    bpf_insn prog[] = {
+        BPF_MOV_IMM(0, 42),
+        // r0 /= 0
+        bpf_insn{
+            .code = code,
+            .dst_reg = 0,
+            .src_reg = 0,
+            .off = 0,
+            .imm = 0,
+        },
+        BPF_RETURN(),
+    };
+    fbl::unique_fd prog_fd = TryLoadProgram(prog, std::size(prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+    EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+}
+
+TEST_F(BpfTestBase, ModByZeroConstant) {
+  const uint8_t kModByZeroCodes[] = {
+      BPF_ALU | BPF_MOD | BPF_K,
+      BPF_ALU64 | BPF_MOD | BPF_K,
+  };
+  for (uint8_t code : kModByZeroCodes) {
+    bpf_insn prog[] = {
+        BPF_MOV_IMM(0, 42),
+        // r0 %= 0
+        bpf_insn{
+            .code = code,
+            .dst_reg = 0,
+            .src_reg = 0,
+            .off = 0,
+            .imm = 0,
+        },
+        BPF_RETURN(),
+    };
+    fbl::unique_fd prog_fd = TryLoadProgram(prog, std::size(prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+    EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+}
+
+TEST_F(BpfTestBase, ShiftOutOfBound) {
+  const std::pair<uint8_t, int32_t> kInvalidShifts[] = {
+      {BPF_ALU | BPF_LSH | BPF_K, 32},
+      {BPF_ALU | BPF_RSH | BPF_K, -1},
+      {BPF_ALU64 | BPF_LSH | BPF_K, 64},
+      {BPF_ALU64 | BPF_ARSH | BPF_K, -1},
+  };
+  for (const auto& [code, imm] : kInvalidShifts) {
+    bpf_insn prog[] = {
+        BPF_MOV_IMM(0, 1),
+        bpf_insn{
+            .code = code,
+            .dst_reg = 0,
+            .src_reg = 0,
+            .off = 0,
+            .imm = imm,
+        },
+        BPF_RETURN(),
+    };
+    fbl::unique_fd prog_fd = TryLoadProgram(prog, std::size(prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+    EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+}
+
+TEST_F(BpfTestBase, ContextUnalignedRead) {
+  bpf_insn unaligned_prog[] = {
+      // r0 = *(uint32_t*)(r1 + 1) - unaligned read from __sk_buff.
+      BPF_LOAD_OFFSET(0, 1, 1),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd =
+      TryLoadProgram(unaligned_prog, std::size(unaligned_prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EACCES));
+
+  // Variable-offset read from __sk_buff must also be rejected, even when aligned and in bounds.
+  bpf_insn variable_offset_prog[] = {
+      // r2 = *(uint32_t*)(r1 + 0)
+      BPF_LOAD_OFFSET(2, 1, 0),
+      // r2 &= 4 (so r2 is 0 or 4, both aligned 4-byte __sk_buff fields)
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_AND | BPF_K,
+          .dst_reg = 2,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 4,
+      },
+      // r1 += r2
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 1,
+          .src_reg = 2,
+          .off = 0,
+          .imm = 0,
+      },
+      // r0 = *(uint32_t*)(r1 + 0)
+      BPF_LOAD_OFFSET(0, 1, 0),
+      BPF_RETURN(),
+  };
+  prog_fd = TryLoadProgram(variable_offset_prog, std::size(variable_offset_prog),
+                           BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EACCES));
+}
+
+TEST_F(BpfTestBase, LdAbsUninitializedR0) {
+  bpf_insn prog[] = {
+      // r6 = r1 (BPF_LD | BPF_ABS expects skb in r6).
+      BPF_MOV_REG(6, 1),
+      // r0 = *(uint8_t*)(skb->data + 0) without initializing r0 first.
+      bpf_insn{
+          .code = BPF_LD | BPF_B | BPF_ABS,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd = TryLoadProgram(prog, std::size(prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_THAT(prog_fd.get(), SyscallSucceeds());
+}
+
+TEST_F(BpfMapTest, PointerHugeOffset) {
+  bpf_insn prog[] = {
+      // *(uint32_t*)(r10 - 4) = 0
+      bpf_insn{
+          .code = BPF_ST | BPF_MEM | BPF_W,
+          .dst_reg = 10,
+          .src_reg = 0,
+          .off = -4,
+          .imm = 0,
+      },
+      BPF_MOV_REG(2, 10),
+      BPF_ADD_IMM(2, -4),
+      BPF_LOAD_MAP(1, array_fd()),
+      BPF_CALL_EXTERNAL(BPF_FUNC_map_lookup_elem),
+      bpf_insn{
+          .code = BPF_JMP | BPF_JEQ | BPF_K,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 6,
+          .imm = 0,
+      },
+      BPF_MOV_REG(6, 0),
+      // r1 = 1ULL << 32 (exceeds the 1 << 29 pointer offset limit)
+      bpf_insn{
+          .code = BPF_LD | BPF_DW | BPF_IMM,
+          .dst_reg = 1,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = 0,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 1,
+      },
+      // Add and then subtract `r1` so the pointer returns in bounds before the dereference,
+      // verifying that `1 << 29` is enforced at the pointer-arithmetic step itself.
+      // r6 += r1
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 6,
+          .src_reg = 1,
+          .off = 0,
+          .imm = 0,
+      },
+      // r6 -= r1
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_SUB | BPF_X,
+          .dst_reg = 6,
+          .src_reg = 1,
+          .off = 0,
+          .imm = 0,
+      },
+      // r0 = *(uint32_t*)(r6 + 0)
+      BPF_LOAD_OFFSET(0, 6, 0),
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd = TryLoadProgram(prog, std::size(prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(BpfTestBase, PointerLeakByEnd) {
+  bpf_insn ptr_swap_prog[] = {
+      // r0 = r10 (frame pointer)
+      BPF_MOV_REG(0, 10),
+      // r0 = htobe64(r0)
+      bpf_insn{
+          .code = BPF_ALU | BPF_END | BPF_TO_BE,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 64,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+
+  // Byte-swapping a pointer register is permitted (coercing the register to an unknown scalar)
+  // when the caller holds CAP_SYS_ADMIN or CAP_PERFMON.
+  fbl::unique_fd prog_fd =
+      TryLoadProgram(ptr_swap_prog, std::size(ptr_swap_prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_THAT(prog_fd.get(), SyscallSucceeds());
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    fbl::unique_fd prog_fd =
+        TryLoadProgram(ptr_swap_prog, std::size(ptr_swap_prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+    EXPECT_THAT(prog_fd.get(), SyscallSucceeds());
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+
+  // Without CAP_SYS_ADMIN or CAP_PERFMON (retaining CAP_BPF to load the program), byte-swapping a
+  // pointer register must be rejected with EACCES.
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    test_helper::UnsetCapabilityEffective(CAP_PERFMON);
+    fbl::unique_fd prog_fd =
+        TryLoadProgram(ptr_swap_prog, std::size(ptr_swap_prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+    EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EACCES));
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+
+  // Byte-swapping an uninitialized register must always be rejected, even with CAP_SYS_ADMIN.
+  bpf_insn uninit_swap_prog[] = {
+      // r2 = htobe64(r2) where r2 is uninitialized.
+      bpf_insn{
+          .code = BPF_ALU | BPF_END | BPF_TO_BE,
+          .dst_reg = 2,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 64,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  prog_fd =
+      TryLoadProgram(uninit_swap_prog, std::size(uninit_swap_prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_THAT(prog_fd.get(), SyscallFailsWithErrno(EACCES));
+}
+
+TEST_F(BpfTestBase, NarrowScalarLoadMasksBounds) {
+  constexpr uint32_t kMapValueSize = 65536;
+  fbl::unique_fd array_map = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(uint32_t), kMapValueSize, 1);
+  ASSERT_TRUE(array_map.is_valid());
+
+  // Narrow loads (u8, u16, u32) from PtrToMemory (a 64 KiB map value) must constrain the
+  // destination register's upper bound to the load width so it can index into the map value
+  // without an explicit bounds-check branch (including unshifted 16-bit loads as emitted for
+  // tracepoint __data_loc offset addition, b/582666680).
+  bpf_insn mem_narrow_prog[] = {
+      // r2 = r10 - 4; *(uint32_t*)(r2 + 0) = 0
+      BPF_MOV_REG(2, 10),
+      BPF_ADD_IMM(2, -4),
+      BPF_STORE_W(2, 0),
+      // r1 = array_map (2 insns)
+      BPF_LOAD_MAP(1, array_map.get()),
+      // r0 = bpf_map_lookup_elem(r1, r2)
+      BPF_CALL_EXTERNAL(BPF_FUNC_map_lookup_elem),
+      // if r0 == 0 goto +14
+      bpf_insn{
+          .code = BPF_JMP | BPF_JEQ | BPF_K,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 14,
+          .imm = 0,
+      },
+      // r6 = r0 (PtrToMemory, size 65536)
+      BPF_MOV_REG(6, 0),
+      // u8 load: r2 in [0, 255]
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 2,
+          .src_reg = 6,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_REG(7, 6),
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 2,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      // Unshifted u16 load: r2 in [0, 65535]
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_H,
+          .dst_reg = 2,
+          .src_reg = 6,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_REG(7, 6),
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 2,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      // u32 load shifted right by 16: r2 in [0, 65535]
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_W,
+          .dst_reg = 2,
+          .src_reg = 6,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_RSH | BPF_K,
+          .dst_reg = 2,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 16,
+      },
+      BPF_MOV_REG(7, 6),
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 2,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd mem_prog_fd =
+      LoadProgram(mem_narrow_prog, std::size(mem_narrow_prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_TRUE(mem_prog_fd.is_valid());
+
+  // Narrow loads from PtrToStruct (__sk_buff.len u32 load) must likewise constrain the loaded
+  // scalar's bounds.
+  bpf_insn struct_narrow_prog[] = {
+      // r6 = r1 (__sk_buff*)
+      BPF_MOV_REG(6, 1),
+      // r2 = r10 - 4; *(uint32_t*)(r2 + 0) = 0
+      BPF_MOV_REG(2, 10),
+      BPF_ADD_IMM(2, -4),
+      BPF_STORE_W(2, 0),
+      // r1 = array_map (2 insns)
+      BPF_LOAD_MAP(1, array_map.get()),
+      // r0 = bpf_map_lookup_elem(r1, r2)
+      BPF_CALL_EXTERNAL(BPF_FUNC_map_lookup_elem),
+      // if r0 == 0 goto +5
+      bpf_insn{
+          .code = BPF_JMP | BPF_JEQ | BPF_K,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 5,
+          .imm = 0,
+      },
+      // r7 = r0 (PtrToMemory, size 65536)
+      BPF_MOV_REG(7, 0),
+      // r2 = *(uint32_t*)(r6 + offsetof(__sk_buff, len))
+      BPF_LOAD_OFFSET(2, 6, static_cast<int16_t>(offsetof(__sk_buff, len))),
+      // r2 >>= 16 (bounds [0, 0xffffffff] -> [0, 65535])
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_RSH | BPF_K,
+          .dst_reg = 2,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 16,
+      },
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 2,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd struct_prog_fd = LoadProgram(struct_narrow_prog, std::size(struct_narrow_prog),
+                                              BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_TRUE(struct_prog_fd.is_valid());
+
+  // Legacy packet loads (BPF_LD | BPF_ABS | BPF_B) leave r0 as an unbounded scalar on both Linux
+  // and Starnix because runtime SKF_AD_* loads do not mask the return value to the instruction
+  // width. Masking r0 with 0x1ffff keeps the pointer offset within the 1 << 29 pointer-arithmetic
+  // limit (avoiding EINVAL on r7 += r0) while exceeding the 64 KiB map value size unless the u8
+  // packet load had constrained r0 to [0, 255], so dereferencing r7 must be rejected with EACCES.
+  bpf_insn packet_narrow_prog[] = {
+      // r6 = r1 (__sk_buff*)
+      BPF_MOV_REG(6, 1),
+      // r2 = r10 - 4; *(uint32_t*)(r2 + 0) = 0
+      BPF_MOV_REG(2, 10),
+      BPF_ADD_IMM(2, -4),
+      BPF_STORE_W(2, 0),
+      // r1 = array_map (2 insns)
+      BPF_LOAD_MAP(1, array_map.get()),
+      // r0 = bpf_map_lookup_elem(r1, r2)
+      BPF_CALL_EXTERNAL(BPF_FUNC_map_lookup_elem),
+      // if r0 == 0 goto +5
+      bpf_insn{
+          .code = BPF_JMP | BPF_JEQ | BPF_K,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 5,
+          .imm = 0,
+      },
+      // r7 = r0 (PtrToMemory, size 65536)
+      BPF_MOV_REG(7, 0),
+      // r0 = *(uint8_t*)skb[0] (unbounded scalar)
+      bpf_insn{
+          .code = BPF_LD | BPF_ABS | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 0,
+      },
+      // r0 &= 0x1ffff (bounds [0, 131071] if r0 was unbounded, or [0, 255] if masked to u8)
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_AND | BPF_K,
+          .dst_reg = 0,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 0x1ffff,
+      },
+      bpf_insn{
+          .code = BPF_ALU64 | BPF_ADD | BPF_X,
+          .dst_reg = 7,
+          .src_reg = 0,
+          .off = 0,
+          .imm = 0,
+      },
+      bpf_insn{
+          .code = BPF_LDX | BPF_MEM | BPF_B,
+          .dst_reg = 0,
+          .src_reg = 7,
+          .off = 0,
+          .imm = 0,
+      },
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd pkt_prog_fd = TryLoadProgram(packet_narrow_prog, std::size(packet_narrow_prog),
+                                              BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  EXPECT_THAT(pkt_prog_fd.get(), SyscallFailsWithErrno(EACCES));
+}
+
+class BpfMapCapabilityTest
+    : public BpfTestBase,
+      public ::testing::WithParamInterface<std::tuple<uint32_t, bool, bool, bool, bool>> {
+ protected:
+  void SetUp() override {
+    if (!test_helper::HasSysAdmin()) {
+      GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
+    }
+  }
+};
+
+TEST_P(BpfMapCapabilityTest, MapCreation) {
+  auto [map_type, unpriv_bpf_disabled, has_bpf, has_net_admin, has_sys_admin] = GetParam();
+
+  bool is_starnix = test_helper::IsStarnix();
+  if (!is_starnix) {
+    if (map_type == BPF_MAP_TYPE_SK_STORAGE) {
+      GTEST_SKIP() << "Linux requires BTF for SK_STORAGE maps";
+    }
+  }
+
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(unpriv_bpf_disabled);
+  if (unpriv_bpf_disabled_sysctl.is_error() && unpriv_bpf_disabled_sysctl.error_value() == EPERM) {
+    GTEST_SKIP() << "/proc/sys/kernel/unprivileged_bpf_disabled is set to 1";
+  }
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  // Determine expected success.
+  bool cap_bpf_always = (map_type == BPF_MAP_TYPE_LPM_TRIE || map_type == BPF_MAP_TYPE_LRU_HASH ||
+                         map_type == BPF_MAP_TYPE_SK_STORAGE);
+  bool requires_bpf = cap_bpf_always || unpriv_bpf_disabled;
+  bool has_bpf_req = !requires_bpf || has_bpf || has_sys_admin;
+
+  bool requires_net_admin =
+      (map_type == BPF_MAP_TYPE_DEVMAP || map_type == BPF_MAP_TYPE_DEVMAP_HASH);
+  bool has_net_admin_req = !requires_net_admin || has_net_admin || has_sys_admin;
+
+  bool expect_success = has_bpf_req && has_net_admin_req;
+
+  // Some maps need specific flags or sizes.
+  uint32_t key_size = 4;
+  uint32_t value_size = 8;
+  uint32_t max_entries = 32;
+  uint32_t map_flags = 0;
+
+  if (map_type == BPF_MAP_TYPE_LPM_TRIE) {
+    key_size = 8;  // Needs to be at least 8 for LPM_TRIE (prefixlen + key)
+    map_flags = BPF_F_NO_PREALLOC;
+  } else if (map_type == BPF_MAP_TYPE_RINGBUF) {
+    key_size = 0;
+    value_size = 0;
+    max_entries = 4096;
+  } else if (map_type == BPF_MAP_TYPE_SK_STORAGE) {
+    key_size = 4;
+    max_entries = 0;
+    map_flags = BPF_F_NO_PREALLOC;
+  }
+
+  // On some versions of Linux SK_STORAGE maps may need CAP_NET_ADMIN even with
+  // CAP_SYS_ADMIN.
+  bool may_fail = !test_helper::IsStarnix() && !has_net_admin && has_sys_admin &&
+                  map_type == BPF_MAP_TYPE_DEVMAP_HASH;
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    if (!has_bpf) {
+      test_helper::UnsetCapabilityEffective(CAP_BPF);
+    }
+    if (!has_net_admin) {
+      test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+    }
+    if (!has_sys_admin) {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    }
+
+    auto fd = TryCreateMap(map_type, key_size, value_size, max_entries, map_flags);
+    if (may_fail) {
+      EXPECT_THAT(fd.get(), AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EPERM)));
+    } else {
+      EXPECT_THAT(fd.get(), SyscallSucceedsOrFailsWithErrno(expect_success, EPERM));
+    }
+  });
+}
+
+std::string BpfMapCapabilityTestName(
+    const testing::TestParamInfo<BpfMapCapabilityTest::ParamType>& info) {
+  auto [map_type, unpriv_bpf_disabled, has_bpf, has_net_admin, has_sys_admin] = info.param;
+  std::string name;
+  switch (map_type) {
+    case BPF_MAP_TYPE_HASH:
+      name = "hash";
+      break;
+    case BPF_MAP_TYPE_RINGBUF:
+      name = "ringbuf";
+      break;
+    case BPF_MAP_TYPE_SK_STORAGE:
+      name = "sk_storage";
+      break;
+    case BPF_MAP_TYPE_LPM_TRIE:
+      name = "lpm_trie";
+      break;
+    case BPF_MAP_TYPE_LRU_HASH:
+      name = "lru_hash";
+      break;
+    case BPF_MAP_TYPE_DEVMAP_HASH:
+      name = "devmap_hash";
+      break;
+    default:
+      name = std::to_string(map_type);
+      break;
+  }
+  name += unpriv_bpf_disabled ? "_unpriv_disabled" : "_unpriv_enabled";
+  std::string caps;
+  if (has_bpf) {
+    caps += "_bpf";
+  }
+  if (has_net_admin) {
+    caps += "_net_admin";
+  }
+  if (has_sys_admin) {
+    caps += "_sys_admin";
+  }
+  if (caps.empty()) {
+    caps = "_no_caps";
+  }
+  name += caps;
+  return name;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BpfMapCapabilityTests, BpfMapCapabilityTest,
+    ::testing::Combine(::testing::Values(BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_RINGBUF,
+                                         BPF_MAP_TYPE_SK_STORAGE, BPF_MAP_TYPE_LPM_TRIE,
+                                         BPF_MAP_TYPE_LRU_HASH, BPF_MAP_TYPE_DEVMAP_HASH),
+                       ::testing::Bool(), ::testing::Bool(), ::testing::Bool(), ::testing::Bool()),
+    BpfMapCapabilityTestName);
+
+class BpfProgramCapabilityTest
+    : public BpfTestBase,
+      public ::testing::WithParamInterface<std::tuple<uint32_t, bool, bool, bool, bool, bool>> {
+ protected:
+  void SetUp() override {
+    if (!test_helper::HasSysAdmin()) {
+      GTEST_SKIP() << "bpf() system call requires CAP_SYS_ADMIN";
+    }
+  }
+};
+
+TEST_P(BpfProgramCapabilityTest, ProgramLoad) {
+  auto [prog_type, unpriv_bpf_disabled, has_bpf, has_perfmon, has_net_admin, has_sys_admin] =
+      GetParam();
+
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(unpriv_bpf_disabled);
+  if (unpriv_bpf_disabled_sysctl.is_error() && unpriv_bpf_disabled_sysctl.error_value() == EPERM) {
+    GTEST_SKIP() << "/proc/sys/kernel/unprivileged_bpf_disabled is set to 1";
+  }
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  bool allow_unpriv = !unpriv_bpf_disabled && (prog_type == BPF_PROG_TYPE_SOCKET_FILTER ||
+                                               prog_type == BPF_PROG_TYPE_CGROUP_SKB);
+
+  bool bpf_ok = allow_unpriv || has_bpf || has_sys_admin;
+  bool perfmon_ok = has_perfmon || has_sys_admin;
+  bool net_admin_ok = has_net_admin || has_sys_admin;
+
+  bool expect_success = bpf_ok;
+  if (prog_type == BPF_PROG_TYPE_SCHED_CLS) {
+    expect_success = bpf_ok && net_admin_ok;
+  } else if (prog_type == BPF_PROG_TYPE_KPROBE || prog_type == BPF_PROG_TYPE_TRACEPOINT) {
+    expect_success = bpf_ok && perfmon_ok;
+  }
+
+  bpf_insn program_insns[] = {
+      BPF_MOV_IMM(0, 1),
+      BPF_RETURN(),
+  };
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    if (!has_bpf) {
+      test_helper::UnsetCapabilityEffective(CAP_BPF);
+    }
+    if (!has_perfmon) {
+      test_helper::UnsetCapabilityEffective(CAP_PERFMON);
+    }
+    if (!has_net_admin) {
+      test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+    }
+    if (!has_sys_admin) {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    }
+
+    auto fd = TryLoadProgram(program_insns, sizeof(program_insns) / sizeof(program_insns[0]),
+                             prog_type, 0);
+    EXPECT_THAT(fd.get(), SyscallSucceedsOrFailsWithErrno(expect_success, EPERM));
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+std::string BpfProgramCapabilityTestName(
+    const testing::TestParamInfo<BpfProgramCapabilityTest::ParamType>& info) {
+  auto [prog_type, unpriv_bpf_disabled, has_bpf, has_perfmon, has_net_admin, has_sys_admin] =
+      info.param;
+  std::string name;
+  switch (prog_type) {
+    case BPF_PROG_TYPE_SOCKET_FILTER:
+      name = "socket_filter";
+      break;
+    case BPF_PROG_TYPE_CGROUP_SKB:
+      name = "cgroup_skb";
+      break;
+    case BPF_PROG_TYPE_SCHED_CLS:
+      name = "sched_cls";
+      break;
+    case BPF_PROG_TYPE_KPROBE:
+      name = "kprobe";
+      break;
+    default:
+      name = std::to_string(prog_type);
+      break;
+  }
+  name += unpriv_bpf_disabled ? "_unpriv_disabled" : "_unpriv_enabled";
+  std::string caps;
+  if (has_bpf) {
+    caps += "_bpf";
+  }
+  if (has_perfmon) {
+    caps += "_perfmon";
+  }
+  if (has_net_admin) {
+    caps += "_net_admin";
+  }
+  if (has_sys_admin) {
+    caps += "_sys_admin";
+  }
+  if (caps.empty()) {
+    caps = "_no_caps";
+  }
+  name += caps;
+  return name;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BpfProgramCapabilityTests, BpfProgramCapabilityTest,
+    ::testing::Combine(::testing::Values(BPF_PROG_TYPE_SOCKET_FILTER, BPF_PROG_TYPE_CGROUP_SKB,
+                                         BPF_PROG_TYPE_SCHED_CLS, BPF_PROG_TYPE_KPROBE),
+                       ::testing::Bool(), ::testing::Bool(), ::testing::Bool(), ::testing::Bool(),
+                       ::testing::Bool()),
+    BpfProgramCapabilityTestName);
+
+TEST_F(BpfTestBase, ProgRunDoesNotRequireCapabilities) {
+  bpf_insn prog[] = {
+      BPF_MOV_IMM(0, 42),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd = LoadProgram(prog, std::size(prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  ASSERT_TRUE(prog_fd.is_valid());
+
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  uint8_t data_in[64] = {};
+  bpf_attr run_attr = {};
+  run_attr.test.prog_fd = static_cast<uint32_t>(prog_fd.get());
+  run_attr.test.data_size_in = sizeof(data_in);
+  run_attr.test.data_in = reinterpret_cast<uint64_t>(data_in);
+
+  // BPF_PROG_TEST_RUN does not require capabilities even when unprivileged_bpf_disabled is set.
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::DropAllCapabilities();
+    EXPECT_THAT(bpf(BPF_PROG_TEST_RUN, &run_attr), SyscallSucceeds());
+    EXPECT_EQ(run_attr.test.retval, 42u);
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BpfTestBase, BtfLoadRequiresCapBpfOrSysAdmin) {
+  struct MinimalBtf {
+    btf_header header;
+    btf_type ptr_type;
+    char str_section[1];
+  } __attribute__((packed));
+
+  constexpr MinimalBtf kMinimalBtf = {
+      .header =
+          {
+              .magic = BTF_MAGIC,
+              .version = BTF_VERSION,
+              .flags = 0,
+              .hdr_len = sizeof(btf_header),
+              .type_off = 0,
+              .type_len = sizeof(btf_type),
+              .str_off = sizeof(btf_type),
+              .str_len = sizeof(kMinimalBtf.str_section),
+          },
+      .ptr_type =
+          {
+              .name_off = 0,
+              .info = static_cast<uint32_t>(BTF_KIND_PTR) << 24,
+              .type = 0,
+          },
+      .str_section = {'\0'},
+  };
+
+  struct Case {
+    const char* label;
+    bool unpriv_bpf_disabled;
+    std::vector<int> unset_caps;
+    int expected_errno = 0;
+  };
+  test_helper::ForkHelper fork_helper;
+  for (const auto& tc : {
+           Case{
+               .label = "CAP_BPF only", .unpriv_bpf_disabled = true, .unset_caps = {CAP_SYS_ADMIN}},
+           Case{
+               .label = "CAP_SYS_ADMIN only", .unpriv_bpf_disabled = true, .unset_caps = {CAP_BPF}},
+           Case{.label = "neither CAP_BPF nor CAP_SYS_ADMIN",
+                .unpriv_bpf_disabled = false,
+                .unset_caps = {CAP_BPF, CAP_SYS_ADMIN},
+                .expected_errno = EPERM},
+       }) {
+    SCOPED_TRACE(tc.label);
+    auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(tc.unpriv_bpf_disabled);
+    if (unpriv_bpf_disabled_sysctl.is_error()) {
+      ASSERT_FALSE(tc.unpriv_bpf_disabled);
+      ASSERT_EQ(unpriv_bpf_disabled_sysctl.error_value(), EPERM);
+    }
+    fork_helper.RunInForkedProcess([&]() {
+      for (int cap : tc.unset_caps) {
+        test_helper::UnsetCapabilityEffective(cap);
+      }
+      bpf_attr attr = {};
+      attr.btf = reinterpret_cast<uint64_t>(&kMinimalBtf);
+      attr.btf_size = sizeof(kMinimalBtf);
+      fbl::unique_fd fd(bpf(BPF_BTF_LOAD, &attr));
+      if (tc.expected_errno == 0) {
+        EXPECT_THAT(fd.get(), SyscallSucceeds());
+      } else {
+        EXPECT_THAT(fd.get(), SyscallFailsWithErrno(tc.expected_errno));
+      }
+    });
+    EXPECT_TRUE(fork_helper.WaitForChildren());
+  }
+}
+
+TEST_F(BpfMapTest, UnprivilegedMapOpsIgnoreUnprivilegedBpfDisabled) {
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  fbl::unique_fd freeze_map_fd = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), sizeof(int), 1);
+  ASSERT_TRUE(freeze_map_fd.is_valid());
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::DropAllCapabilities();
+
+    int key = 1;
+    int val = 100;
+    bpf_attr update_attr = {
+        .map_fd = static_cast<uint32_t>(map_fd()),
+        .key = reinterpret_cast<uint64_t>(&key),
+        .value = reinterpret_cast<uint64_t>(&val),
+    };
+    EXPECT_THAT(bpf(BPF_MAP_UPDATE_ELEM, &update_attr), SyscallSucceeds());
+
+    int out_val = 0;
+    bpf_attr lookup_attr = {
+        .map_fd = static_cast<uint32_t>(map_fd()),
+        .key = reinterpret_cast<uint64_t>(&key),
+        .value = reinterpret_cast<uint64_t>(&out_val),
+    };
+    EXPECT_THAT(bpf(BPF_MAP_LOOKUP_ELEM, &lookup_attr), SyscallSucceeds());
+    EXPECT_EQ(out_val, 100);
+
+    int next_key = 0;
+    bpf_attr next_key_attr = {
+        .map_fd = static_cast<uint32_t>(map_fd()),
+        .next_key = reinterpret_cast<uint64_t>(&next_key),
+    };
+    EXPECT_THAT(bpf(BPF_MAP_GET_NEXT_KEY, &next_key_attr), SyscallSucceeds());
+    EXPECT_EQ(next_key, 1);
+
+    bpf_attr delete_attr = {
+        .map_fd = static_cast<uint32_t>(map_fd()),
+        .key = reinterpret_cast<uint64_t>(&key),
+    };
+    EXPECT_THAT(bpf(BPF_MAP_DELETE_ELEM, &delete_attr), SyscallSucceeds());
+
+    bpf_attr freeze_attr = {.map_fd = static_cast<uint32_t>(freeze_map_fd.get())};
+    EXPECT_THAT(bpf(BPF_MAP_FREEZE, &freeze_attr), SyscallSucceeds());
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BpfMapTest, UnprivilegedObjOpsIgnoreUnprivilegedBpfDisabled) {
+  constexpr char kPinPath[] = "/sys/fs/bpf/unpriv_pin_test";
+
+  bpf_insn prog_insns[] = {
+      BPF_MOV_IMM(0, 1),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd =
+      LoadProgram(prog_insns, std::size(prog_insns), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  ASSERT_TRUE(prog_fd.is_valid());
+
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  unlink(kPinPath);
+  auto cleanup_pin = fit::defer([&]() { unlink(kPinPath); });
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_BPF);
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+
+    EXPECT_THAT(BpfGetMapId(map_fd()), SyscallSucceeds());
+    EXPECT_THAT(BpfGetProgId(prog_fd.get()), SyscallSucceeds());
+    EXPECT_THAT(TryPin(array_fd(), kPinPath), SyscallSucceeds());
+
+    fbl::unique_fd get_fd = BpfFdGet(kPinPath, 0);
+    EXPECT_THAT(get_fd.get(), SyscallSucceeds());
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+class BpfCgroupTest : public BpfTestBase {
+ protected:
+  const uint16_t BLOCKED_PORT = 1236;
+
+  void SetUp() override {
+    ASSERT_FALSE(temp_dir_.path().empty());
+    int mount_result = mount(nullptr, temp_dir_.path().c_str(), "cgroup2", 0, nullptr);
+    if (mount_result == -1 && errno == EPERM) {
+      GTEST_SKIP() << "Can't mount cgroup2.";
+    }
+    ASSERT_EQ(mount_result, 0);
+
+    root_cgroup_.reset(open(temp_dir_.path().c_str(), O_RDONLY));
+    assert(root_cgroup_);
+  }
+
+  fbl::unique_fd LoadBlockPortProgram(uint32_t expected_attach_type, int32_t block_ret = 0,
+                                      int32_t allow_ret = 1) {
+    // A bpf program that blocks bind on BLOCKED_PORT.
+    bpf_insn program[] = {
+        // r0 <- [r1+24] (bpf_sock_addr.user_port)
+        BPF_LOAD_OFFSET(0, 1, offsetof(bpf_sock_addr, user_port)),
+        // r0 != BLOCKED_PORT -> JMP 2
+        BPF_JNE_IMM(0, htons(BLOCKED_PORT), 2),
+
+        // r0 <- block_ret
+        BPF_MOV_IMM(0, block_ret),
+        // exit
+        BPF_RETURN(),
+
+        // r0 <- allow_ret
+        BPF_MOV_IMM(0, allow_ret),
+        // exit
+        BPF_RETURN(),
+    };
+
+    return LoadProgram(program, sizeof(program) / sizeof(program[0]),
+                       BPF_PROG_TYPE_CGROUP_SOCK_ADDR, expected_attach_type);
+  }
+
+  fbl::unique_fd LoadConstSockAddrProgram(uint32_t expected_attach_type, int32_t return_value) {
+    bpf_insn program[] = {
+        BPF_MOV_IMM(0, return_value),
+        BPF_RETURN(),
+    };
+
+    return LoadProgram(program, sizeof(program) / sizeof(program[0]),
+                       BPF_PROG_TYPE_CGROUP_SOCK_ADDR, expected_attach_type);
+  }
+
+  std::optional<uint16_t> FindAvailablePrivilegedPort(int domain, int upper_bound) {
+    int limit = std::min(upper_bound, 1024);
+    for (int port = std::min(600, limit); port < limit; ++port) {
+      if (TryBind(static_cast<uint16_t>(port), 0, domain)) {
+        return static_cast<uint16_t>(port);
+      }
+    }
+    for (int port = 1; port < std::min(600, limit); ++port) {
+      if (TryBind(static_cast<uint16_t>(port), 0, domain)) {
+        return static_cast<uint16_t>(port);
+      }
+    }
+    return std::nullopt;
+  }
+
+  fbl::unique_fd LoadCgroupSkbProgram(uint32_t expected_attach_type) {
+    bpf_insn program[] = {
+        BPF_MOV_IMM(0, 1),
+        BPF_RETURN(),
+    };
+
+    return LoadProgram(program, sizeof(program) / sizeof(program[0]), BPF_PROG_TYPE_CGROUP_SKB,
+                       expected_attach_type);
+  }
+
+  int TryAttachToRootCgroup(uint32_t attach_type, int prog_fd) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.target_fd = root_cgroup_.get();
+    attr.attach_bpf_fd = prog_fd;
+    attr.attach_type = attach_type;
+    return bpf(BPF_PROG_ATTACH, &attr);
+  }
+
+  void AttachToRootCgroup(uint32_t attach_type, int prog_fd) {
+    ASSERT_THAT(TryAttachToRootCgroup(attach_type, prog_fd), SyscallSucceeds());
+  }
+
+  int TryDetachFromRootCgroup(uint32_t attach_type) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.target_fd = root_cgroup_.get();
+    attr.attach_type = attach_type;
+    return bpf(BPF_PROG_DETACH, &attr);
+  }
+
+  void DetachFromRootCgroup(uint32_t attach_type) {
+    ASSERT_THAT(TryDetachFromRootCgroup(attach_type), SyscallSucceeds());
+  }
+
+  testing::AssertionResult TryBind(uint16_t port, int expected_errno, int domain = AF_INET) {
+    fbl::unique_fd sock(socket(domain, SOCK_DGRAM, IPPROTO_UDP));
+    if (!sock) {
+      return testing::AssertionFailure() << "socket failed: " << strerror(errno);
+    }
+    sockaddr_in addr4 = {
+        .sin_family = AF_INET,
+        .sin_port = htons(port),
+        .sin_addr =
+            {
+                .s_addr = htonl(INADDR_LOOPBACK),
+            },
+    };
+    sockaddr_in6 addr6 = {
+        .sin6_family = AF_INET6,
+        .sin6_port = htons(port),
+        .sin6_addr = IN6ADDR_ANY_INIT,
+    };
+    sockaddr* addr = domain == AF_INET6 ? reinterpret_cast<sockaddr*>(&addr6)
+                                        : reinterpret_cast<sockaddr*>(&addr4);
+    socklen_t addrlen = domain == AF_INET6 ? sizeof(addr6) : sizeof(addr4);
+    int r = bind(sock.get(), addr, addrlen);
+    if (expected_errno) {
+      if (r != -1) {
+        return testing::AssertionFailure() << "bind succeeded when it expected to fail";
+      }
+      if (errno != expected_errno) {
+        return testing::AssertionFailure() << "bind failed with an invalid errno=" << errno
+                                           << ", expected errno=" << expected_errno;
+      }
+    } else if (r != 0) {
+      return testing::AssertionFailure() << "bind failed: " << strerror(errno);
+    }
+    return testing::AssertionSuccess();
+  }
+
+  testing::AssertionResult TryConnect(uint16_t port, int expected_errno) {
+    fbl::unique_fd sock(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    if (!sock) {
+      return testing::AssertionFailure() << "socket failed: " << strerror(errno);
+    }
+
+    sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(port),
+        .sin_addr =
+            {
+                .s_addr = htonl(INADDR_LOOPBACK),
+            },
+    };
+    int r = connect(sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (expected_errno) {
+      if (r != -1) {
+        return testing::AssertionFailure() << "connect succeeded when it expected to fail";
+      }
+      if (errno != expected_errno) {
+        return testing::AssertionFailure() << "connect failed with an invalid errno=" << errno
+                                           << ", expected errno=" << expected_errno;
+      }
+    } else if (r != 0) {
+      return testing::AssertionFailure() << "connect failed: " << strerror(errno);
+    }
+    return testing::AssertionSuccess();
+  }
+
+ protected:
+  test_helper::ScopedTempDir temp_dir_;
+  fbl::unique_fd root_cgroup_;
+};
+
+TEST_F(BpfCgroupTest, BlockBind) {
+  ASSERT_TRUE(TryBind(BLOCKED_PORT, 0));
+
+  auto prog = LoadBlockPortProgram(BPF_CGROUP_INET4_BIND);
+
+  AttachToRootCgroup(BPF_CGROUP_INET4_BIND, prog.get());
+
+  // The port should be blocked now.
+  ASSERT_TRUE(TryBind(BLOCKED_PORT, EPERM));
+
+  // Other ports are not blocked.
+  ASSERT_TRUE(TryBind(BLOCKED_PORT + 1, 0));
+
+  DetachFromRootCgroup(BPF_CGROUP_INET4_BIND);
+
+  // Repeated attempt to detach the program should fail.
+  EXPECT_EQ(TryDetachFromRootCgroup(BPF_CGROUP_INET4_BIND), -1);
+  EXPECT_EQ(errno, ENOENT);
+
+  // Should be unblocked now.
+  ASSERT_TRUE(TryBind(BLOCKED_PORT, 0));
+}
+
+TEST_F(BpfCgroupTest, BlockBindWithReturnFlags) {
+  if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(5, 12)) {
+    GTEST_SKIP() << "BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE return values require Linux >= 5.12.";
+  }
+
+  // BPF_CGROUP_INET{4,6}_BIND encodes BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE (1) in result >> 1
+  // and the allow/reject verdict in result & 1: 2 rejects the bind, 3 allows it.
+  constexpr int32_t kRejectWithNoCapNetBindService = 2;
+  constexpr int32_t kAllowWithNoCapNetBindService = 3;
+
+  {
+    SCOPED_TRACE("BPF_CGROUP_INET4_BIND");
+    ASSERT_TRUE(TryBind(BLOCKED_PORT, 0, AF_INET));
+    auto prog = LoadBlockPortProgram(BPF_CGROUP_INET4_BIND, kRejectWithNoCapNetBindService,
+                                     kAllowWithNoCapNetBindService);
+    AttachToRootCgroup(BPF_CGROUP_INET4_BIND, prog.get());
+    EXPECT_TRUE(TryBind(BLOCKED_PORT, EPERM, AF_INET));
+    EXPECT_TRUE(TryBind(BLOCKED_PORT + 1, 0, AF_INET));
+    DetachFromRootCgroup(BPF_CGROUP_INET4_BIND);
+    EXPECT_TRUE(TryBind(BLOCKED_PORT, 0, AF_INET));
+  }
+
+  {
+    SCOPED_TRACE("BPF_CGROUP_INET6_BIND");
+    ASSERT_TRUE(TryBind(BLOCKED_PORT, 0, AF_INET6));
+    auto prog = LoadBlockPortProgram(BPF_CGROUP_INET6_BIND, kRejectWithNoCapNetBindService,
+                                     kAllowWithNoCapNetBindService);
+    AttachToRootCgroup(BPF_CGROUP_INET6_BIND, prog.get());
+    EXPECT_TRUE(TryBind(BLOCKED_PORT, EPERM, AF_INET6));
+    EXPECT_TRUE(TryBind(BLOCKED_PORT + 1, 0, AF_INET6));
+    DetachFromRootCgroup(BPF_CGROUP_INET6_BIND);
+    EXPECT_TRUE(TryBind(BLOCKED_PORT, 0, AF_INET6));
+  }
+}
+
+TEST_F(BpfCgroupTest, BindBypassCapNetBindService) {
+  if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(5, 12)) {
+    GTEST_SKIP() << "BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE requires Linux >= 5.12.";
+  }
+  if (!test_helper::HasCapability(CAP_NET_BIND_SERVICE)) {
+    GTEST_SKIP() << "Test requires CAP_NET_BIND_SERVICE initially.";
+  }
+
+  int unprivileged_port_start = 1024;
+  if (!test_helper::IsStarnix()) {
+    std::ifstream sysctl_file("/proc/sys/net/ipv4/ip_unprivileged_port_start");
+    if (sysctl_file.is_open()) {
+      sysctl_file >> unprivileged_port_start;
+    }
+    if (unprivileged_port_start <= 1) {
+      GTEST_SKIP() << "ip_unprivileged_port_start=" << unprivileged_port_start
+                   << " leaves no privileged ports to test.";
+    }
+  }
+
+  constexpr int32_t kAllowDefault = 1;
+  constexpr int32_t kRejectWithNoCapNetBindService = 2;
+  constexpr int32_t kAllowWithNoCapNetBindService = 3;
+
+  struct Case {
+    const char* name;
+    int domain;
+    uint32_t attach_type;
+  };
+  for (const auto& tc : {
+           Case{"BPF_CGROUP_INET4_BIND", AF_INET, BPF_CGROUP_INET4_BIND},
+           Case{"BPF_CGROUP_INET6_BIND", AF_INET6, BPF_CGROUP_INET6_BIND},
+       }) {
+    SCOPED_TRACE(tc.name);
+    auto priv_port = FindAvailablePrivilegedPort(tc.domain, unprivileged_port_start);
+    ASSERT_TRUE(priv_port.has_value()) << "No available privileged port found";
+
+    auto expect_unprivileged_bind = [&](int expected_errno) {
+      test_helper::ForkHelper fork_helper;
+      fork_helper.RunInForkedProcess([&]() {
+        test_helper::UnsetCapabilityEffective(CAP_NET_BIND_SERVICE);
+        EXPECT_TRUE(TryBind(*priv_port, expected_errno, tc.domain));
+      });
+      EXPECT_TRUE(fork_helper.WaitForChildren());
+    };
+
+    // 1. Without a cgroup bind program, binding < 1024 without CAP_NET_BIND_SERVICE fails with
+    // EACCES.
+    expect_unprivileged_bind(EACCES);
+
+    // 2. Returning 1 (Allow without BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE) still enforces
+    // CAP_NET_BIND_SERVICE -> EACCES.
+    {
+      auto allow_prog = LoadConstSockAddrProgram(tc.attach_type, kAllowDefault);
+      AttachToRootCgroup(tc.attach_type, allow_prog.get());
+      expect_unprivileged_bind(EACCES);
+      DetachFromRootCgroup(tc.attach_type);
+    }
+
+    // 3. Returning 3 (Allow with BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE) bypasses
+    // CAP_NET_BIND_SERVICE -> bind succeeds.
+    {
+      auto bypass_prog = LoadConstSockAddrProgram(tc.attach_type, kAllowWithNoCapNetBindService);
+      AttachToRootCgroup(tc.attach_type, bypass_prog.get());
+      expect_unprivileged_bind(0);
+      DetachFromRootCgroup(tc.attach_type);
+    }
+
+    // 4. Returning 2 (Block with BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE) rejects in eBPF before
+    // CAP_NET_BIND_SERVICE -> EPERM.
+    {
+      auto reject_prog = LoadConstSockAddrProgram(tc.attach_type, kRejectWithNoCapNetBindService);
+      AttachToRootCgroup(tc.attach_type, reject_prog.get());
+      expect_unprivileged_bind(EPERM);
+      DetachFromRootCgroup(tc.attach_type);
+    }
+  }
+}
+
+TEST_F(BpfCgroupTest, BlockConnect) {
+  ASSERT_TRUE(TryConnect(BLOCKED_PORT, 0));
+
+  auto prog = LoadBlockPortProgram(BPF_CGROUP_INET4_CONNECT);
+
+  AttachToRootCgroup(BPF_CGROUP_INET4_CONNECT, prog.get());
+
+  // The port should be blocked now.
+  ASSERT_TRUE(TryConnect(BLOCKED_PORT, EPERM));
+
+  // Other ports are not blocked.
+  ASSERT_TRUE(TryConnect(BLOCKED_PORT + 1, 0));
+
+  DetachFromRootCgroup(BPF_CGROUP_INET4_CONNECT);
+
+  // Should be unblocked now.
+  ASSERT_TRUE(TryConnect(BLOCKED_PORT, 0));
+}
+
+// Checks that epoll is handled properly for program FDs.
+TEST_F(BpfCgroupTest, ProgFdEpoll) {
+  auto prog = LoadBlockPortProgram(BPF_CGROUP_INET4_CONNECT);
+
+  fbl::unique_fd epollfd(SAFE_SYSCALL(epoll_create(1)));
+
+  struct epoll_event ev;
+  ev.events = EPOLLIN;
+
+  ASSERT_EQ(epoll_ctl(epollfd.get(), EPOLL_CTL_ADD, prog.get(), &ev), -1);
+  ASSERT_EQ(errno, EPERM);
+}
+
+TEST_F(BpfCgroupTest, CgroupSkbAttachRequiresNetAdmin) {
+  auto prog = LoadCgroupSkbProgram(BPF_CGROUP_INET_INGRESS);
+
+  AttachToRootCgroup(BPF_CGROUP_INET_INGRESS, prog.get());
+  DetachFromRootCgroup(BPF_CGROUP_INET_INGRESS);
+
+  // Older versions of Linux behave inconsisntently with current versions:
+  //  - CAP_NET_ADMIN is needed even with CAP_SYS_ADMIN.
+  //  - EINVAL returned instead of EPERM.
+  bool version_at_least_6_9 = test_helper::IsKernelVersionAtLeast(6, 9);
+
+  test_helper::ForkHelper fork_helper;
+  if (version_at_least_6_9) {
+    SCOPED_TRACE("Without CAP_NET_ADMIN");
+    fork_helper.RunInForkedProcess([&]() {
+      test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+      AttachToRootCgroup(BPF_CGROUP_INET_INGRESS, prog.get());
+      DetachFromRootCgroup(BPF_CGROUP_INET_INGRESS);
+    });
+    ASSERT_TRUE(fork_helper.WaitForChildren());
+  }
+
+  {
+    SCOPED_TRACE("Without CAP_SYS_ADMIN");
+    fork_helper.RunInForkedProcess([&]() {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+      AttachToRootCgroup(BPF_CGROUP_INET_INGRESS, prog.get());
+      DetachFromRootCgroup(BPF_CGROUP_INET_INGRESS);
+    });
+    ASSERT_TRUE(fork_helper.WaitForChildren());
+  }
+
+  {
+    SCOPED_TRACE("Without CAP_SYS_ADMIN and CAP_BPF, unpriv_disabled");
+    auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+    ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+    fork_helper.RunInForkedProcess([&]() {
+      test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+      test_helper::UnsetCapabilityEffective(CAP_BPF);
+      AttachToRootCgroup(BPF_CGROUP_INET_INGRESS, prog.get());
+      DetachFromRootCgroup(BPF_CGROUP_INET_INGRESS);
+    });
+    ASSERT_TRUE(fork_helper.WaitForChildren());
+  }
+
+  SCOPED_TRACE("Without CAP_SYS_ADMIN and CAP_NET_ADMIN");
+  AttachToRootCgroup(BPF_CGROUP_INET_INGRESS, prog.get());
+  auto detach_on_exit = fit::defer([&]() { TryDetachFromRootCgroup(BPF_CGROUP_INET_INGRESS); });
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+    EXPECT_THAT(TryAttachToRootCgroup(BPF_CGROUP_INET_INGRESS, prog.get()), SyscallFails());
+
+    // On Linux this may fail with `EINVAL`,
+    if (version_at_least_6_9) {
+      EXPECT_EQ(errno, EPERM);
+    }
+
+    test_helper::DropAllCapabilities();
+    EXPECT_THAT(TryDetachFromRootCgroup(BPF_CGROUP_INET_INGRESS), SyscallSucceeds());
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+class BpfIdTest : public BpfTestBase {
+ protected:
+  std::optional<int> GetNext(int cmd, int start_id) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.start_id = start_id;
+    int result = bpf(cmd, &attr);
+    if (result < 0) {
+      return std::nullopt;
+    }
+    return attr.next_id;
+  }
+
+  std::vector<int> GetObjectList(int get_next_cmd) {
+    int last = 0;
+    std::vector<int> result;
+    while (true) {
+      auto next = GetNext(get_next_cmd, last);
+      if (!next) {
+        EXPECT_EQ(errno, ENOENT);
+        break;
+      }
+      last = *next;
+      result.push_back(*next);
+    }
+    return result;
+  }
+
+  std::vector<int> GetProgIds() { return GetObjectList(BPF_PROG_GET_NEXT_ID); }
+  std::vector<int> GetMapIds() { return GetObjectList(BPF_MAP_GET_NEXT_ID); }
+};
+
+TEST_F(BpfIdTest, ProgIds) {
+  auto progs_before = GetProgIds();
+
+  // A bpf program that blocks bind on 42.
+  bpf_insn program[] = {
+      // r0 <- 1
+      BPF_MOV_IMM(0, 1),
+      // exit
+      BPF_RETURN(),
+  };
+
+  auto prog =
+      LoadProgram(program, sizeof(program) / sizeof(program[0]), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  int prog_id = BpfGetProgId(prog.get());
+
+  auto progs_after = GetProgIds();
+
+  ASSERT_TRUE(std::find(progs_before.begin(), progs_before.end(), prog_id) == progs_before.end());
+  ASSERT_TRUE(std::find(progs_after.begin(), progs_after.end(), prog_id) != progs_after.end());
+
+  prog.reset();
+
+  progs_after = GetProgIds();
+  ASSERT_TRUE(std::find(progs_after.begin(), progs_after.end(), prog_id) == progs_after.end());
+}
+
+TEST_F(BpfIdTest, MapIds) {
+  auto maps_before = GetMapIds();
+
+  auto map = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, 10);
+  int map_id = BpfGetMapId(map.get());
+
+  auto maps_after = GetMapIds();
+
+  ASSERT_TRUE(std::find(maps_before.begin(), maps_before.end(), map_id) == maps_before.end());
+  ASSERT_TRUE(std::find(maps_after.begin(), maps_after.end(), map_id) != maps_after.end());
+
+  map.reset();
+
+  maps_after = GetMapIds();
+  ASSERT_TRUE(std::find(maps_after.begin(), maps_after.end(), map_id) == maps_after.end());
+}
+
+TEST_F(BpfIdTest, RequiresSysAdmin) {
+  if (!test_helper::HasCapability(CAP_SYS_ADMIN)) {
+    GTEST_SKIP() << "Test expects CAP_SYS_ADMIN";
+  }
+
+  // Create a BPF program and a map while capabilities are still present.
+  bpf_insn program_insns[] = {
+      BPF_MOV_IMM(0, 1),
+      BPF_RETURN(),
+  };
+  auto prog = LoadProgram(program_insns, sizeof(program_insns) / sizeof(program_insns[0]),
+                          BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  int prog_id = BpfGetProgId(prog.get());
+
+  auto map = CreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), 1024, 10);
+  int map_id = BpfGetMapId(map.get());
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([prog_id, map_id] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+
+    // BPF_PROG_GET_NEXT_ID
+    attr.start_id = 0;
+    EXPECT_EQ(bpf(BPF_PROG_GET_NEXT_ID, &attr), -1);
+    EXPECT_EQ(errno, EPERM);
+
+    // BPF_MAP_GET_NEXT_ID
+    memset(&attr, 0, sizeof(attr));
+    attr.start_id = 0;
+    EXPECT_EQ(bpf(BPF_MAP_GET_NEXT_ID, &attr), -1);
+    EXPECT_EQ(errno, EPERM);
+
+    // BPF_PROG_GET_FD_BY_ID
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_id = prog_id;
+    EXPECT_EQ(bpf(BPF_PROG_GET_FD_BY_ID, &attr), -1);
+    EXPECT_EQ(errno, EPERM);
+
+    // BPF_MAP_GET_FD_BY_ID
+    memset(&attr, 0, sizeof(attr));
+    attr.map_id = map_id;
+    EXPECT_EQ(bpf(BPF_MAP_GET_FD_BY_ID, &attr), -1);
+    EXPECT_EQ(errno, EPERM);
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BpfCgroupTest, QueryProg) {
+  // Load program
+  bpf_insn program[] = {
+      BPF_MOV_IMM(0, 1),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd = LoadProgram(program, sizeof(program) / sizeof(program[0]),
+                                       BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_BIND);
+  ASSERT_TRUE(prog_fd.is_valid());
+
+  // Attach program
+  AttachToRootCgroup(BPF_CGROUP_INET4_BIND, prog_fd.get());
+
+  // Query program
+  uint32_t prog_ids[4] = {};
+  bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.query.target_fd = root_cgroup_.get();
+  attr.query.attach_type = BPF_CGROUP_INET4_BIND;
+  attr.query.prog_cnt = 4;
+  attr.query.prog_ids = reinterpret_cast<uint64_t>(prog_ids);
+
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+  EXPECT_EQ(attr.query.prog_cnt, 1u);
+  EXPECT_NE(prog_ids[0], 0u);
+
+  // Query program count with prog_cnt = 0 and prog_ids = NULL.
+  memset(&attr, 0, sizeof(attr));
+  attr.query.target_fd = root_cgroup_.get();
+  attr.query.attach_type = BPF_CGROUP_INET4_BIND;
+  attr.query.prog_cnt = 0;
+  attr.query.prog_ids = 0;
+
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+  EXPECT_EQ(attr.query.prog_cnt, 1u);
+
+  // Querying succeeds with CAP_NET_ADMIN alone (without CAP_BPF or CAP_SYS_ADMIN).
+  test_helper::ForkHelper fork_helper;
+  attr.query.prog_cnt = 0;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_BPF);
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    EXPECT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+    EXPECT_EQ(attr.query.prog_cnt, 1u);
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+
+  // Querying without CAP_NET_ADMIN fails with EPERM.
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+    EXPECT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallFailsWithErrno(EPERM));
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+
+  DetachFromRootCgroup(BPF_CGROUP_INET4_BIND);
+
+  // Query after detach returns 0 programs.
+  memset(&attr, 0, sizeof(attr));
+  attr.query.target_fd = root_cgroup_.get();
+  attr.query.attach_type = BPF_CGROUP_INET4_BIND;
+  attr.query.prog_cnt = 4;
+  attr.query.prog_ids = reinterpret_cast<uint64_t>(prog_ids);
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+  EXPECT_EQ(attr.query.prog_cnt, 0u);
+
+  // Query netstack-attached cgroup skb program (BPF_CGROUP_INET_INGRESS).
+  auto skb_prog_fd = LoadCgroupSkbProgram(BPF_CGROUP_INET_INGRESS);
+  AttachToRootCgroup(BPF_CGROUP_INET_INGRESS, skb_prog_fd.get());
+
+  memset(prog_ids, 0, sizeof(prog_ids));
+  memset(&attr, 0, sizeof(attr));
+  attr.query.target_fd = root_cgroup_.get();
+  attr.query.attach_type = BPF_CGROUP_INET_INGRESS;
+  attr.query.prog_cnt = 4;
+  attr.query.prog_ids = reinterpret_cast<uint64_t>(prog_ids);
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &attr), SyscallSucceeds());
+  EXPECT_EQ(attr.query.prog_cnt, 1u);
+  EXPECT_NE(prog_ids[0], 0u);
+
+  DetachFromRootCgroup(BPF_CGROUP_INET_INGRESS);
+}
+
+TEST(BpfTest, SocketFilterDiamondBranchingBounded) {
+  // Construct a cBPF diamond-branching program (64 conditional branches that converge at every
+  // step: 2^64 abstract paths without state pruning). Both Linux and Starnix must complete
+  // verification quickly without unbounded memory or CPU growth.
+  std::vector<sock_filter> filter;
+  filter.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_LEN, 0));
+  for (int i = 0; i < 64; ++i) {
+    filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(i), 0, 1));
+    filter.push_back(BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 1));
+  }
+  filter.push_back(BPF_STMT(BPF_RET | BPF_K, 0xffff));
+
+  sock_fprog prog = {
+      .len = static_cast<unsigned short>(filter.size()),
+      .filter = filter.data(),
+  };
+
+  bool verified_on_at_least_one_socket = false;
+
+  fbl::unique_fd udp_sock(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(udp_sock.is_valid()) << strerror(errno);
+  if (setsockopt(udp_sock.get(), SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) == 0) {
+    verified_on_at_least_one_socket = true;
+  } else {
+    // Starnix currently supports SO_ATTACH_FILTER only on AF_PACKET sockets and returns ENOTSUP
+    // on AF_INET sockets.
+    EXPECT_THAT(errno, testing::AnyOf(testing::Eq(ENOTSUP), testing::Eq(EOPNOTSUPP)))
+        << "Unexpected errno: " << strerror(errno);
+  }
+
+  fbl::unique_fd packet_sock(socket(AF_PACKET, SOCK_RAW, 0));
+  if (packet_sock.is_valid()) {
+    EXPECT_THAT(setsockopt(packet_sock.get(), SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)),
+                SyscallSucceeds());
+    verified_on_at_least_one_socket = true;
+  } else {
+    EXPECT_TRUE(errno == EPERM || errno == EACCES || errno == EAFNOSUPPORT)
+        << "Unexpected errno: " << strerror(errno);
+    if (!verified_on_at_least_one_socket) {
+      GTEST_SKIP() << "CAP_NET_RAW required for AF_PACKET socket";
+    }
+  }
+
+  EXPECT_TRUE(verified_on_at_least_one_socket);
+}
+
+TEST_F(BpfTestBase, SocketFilterSoAttachBpf) {
+  bpf_insn program[] = {
+      {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0xffff},
+      {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+  };
+  fbl::unique_fd prog_fd = LoadProgram(program, std::size(program), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  ASSERT_TRUE(prog_fd.is_valid());
+
+  bool verified_on_at_least_one_socket = false;
+
+  fbl::unique_fd udp_sock(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(udp_sock.is_valid()) << strerror(errno);
+  int fd = prog_fd.get();
+  if (setsockopt(udp_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(fd)) == 0) {
+    verified_on_at_least_one_socket = true;
+  } else {
+    EXPECT_THAT(errno, testing::AnyOf(testing::Eq(ENOTSUP), testing::Eq(EOPNOTSUPP)))
+        << "Unexpected errno: " << strerror(errno);
+  }
+
+  fbl::unique_fd packet_sock(socket(AF_PACKET, SOCK_RAW, 0));
+  if (packet_sock.is_valid()) {
+    EXPECT_THAT(setsockopt(packet_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &fd, sizeof(fd)),
+                SyscallSucceeds());
+    verified_on_at_least_one_socket = true;
+
+    // Reject attaching a program of wrong type (e.g. CGROUP_SKB).
+    bpf_insn cgroup_program[] = {
+        {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 1},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+    fbl::unique_fd cgroup_prog_fd =
+        LoadProgram(cgroup_program, std::size(cgroup_program), BPF_PROG_TYPE_CGROUP_SKB, 0);
+    if (cgroup_prog_fd.is_valid()) {
+      int invalid_fd = cgroup_prog_fd.get();
+      EXPECT_THAT(
+          setsockopt(packet_sock.get(), SOL_SOCKET, SO_ATTACH_BPF, &invalid_fd, sizeof(invalid_fd)),
+          SyscallFailsWithErrno(EINVAL));
+    }
+  } else {
+    EXPECT_TRUE(errno == EPERM || errno == EACCES || errno == EAFNOSUPPORT)
+        << "Unexpected errno: " << strerror(errno);
+    if (!verified_on_at_least_one_socket) {
+      GTEST_SKIP() << "CAP_NET_RAW required for AF_PACKET socket";
+    }
+  }
+
+  EXPECT_TRUE(verified_on_at_least_one_socket);
+}
+
+TEST_F(BpfTestBase, VerifierRejectsUnboundedBackwardLoop) {
+  // Backward jump loop: r0 = 0; loop: r0 += 1; if r0 != 2000000 goto loop; exit
+  // In Starnix, this exceeds MAX_JMP_SEQ (8,192) after 8,193 jumps (16,385 instructions, well
+  // below BPF_MAX_INSTS = 65,536). In Linux, 2,000,000 iterations also exceeds the verifier
+  // complexity limits (BPF_COMPLEXITY_LIMIT_JMP_SEQ / BPF_COMPLEXITY_LIMIT_INSNS).
+  // Load with log_level = 0 so the Linux kernel verifier returns E2BIG directly rather than
+  // ENOSPC from overflowing a small log_buf.
+  bpf_insn program[] = {
+      BPF_MOV_IMM(0, 0),
+      BPF_ADD_IMM(0, 1),
+      BPF_JNE_IMM(0, 2000000, -2),
+      BPF_RETURN(),
+  };
+
+  union bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+  attr.insns = reinterpret_cast<uint64_t>(program);
+  attr.insn_cnt = static_cast<uint32_t>(sizeof(program) / sizeof(program[0]));
+  attr.license = reinterpret_cast<uint64_t>("N/A");
+
+  fbl::unique_fd fd(bpf(BPF_PROG_LOAD, &attr));
+  EXPECT_THAT(fd.get(), SyscallFailsWithErrno(E2BIG));
+}
+
+}  // namespace

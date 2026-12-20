@@ -1,0 +1,67 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [
+        "//src/devices/board/lib/dml-config:host_tests",
+        "//src/devices/tests/fhcp:host_tests",
+        "//src/devices/tools/fidlgen_banjo:fidlgen_banjo_lib_test",
+        "//src/devices/tools/fidlgen_banjo/tests:host_tests",
+    ],
+)
+
+test_suite(
+    name = "target_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//src/devices/bin/driver_debug/tests",
+        "//src/devices/bin/driver_playground:tests",
+        "//src/devices/bin/driver_runtime:tests",
+        "//src/devices/block/bin/sdio:tests",
+        "//src/devices/block/bin/ufsutil:tests",
+        "//src/devices/block/lib/common:tests",
+        "//src/devices/block/tests/rpmb-integration-test:tests",
+        "//src/devices/board/lib/dml-config:tests",
+        "//src/devices/clock/lib/clocktree/tests:clocktree_test",
+        "//src/devices/gpio/bin/gpioutil:gpioutil-test",
+        "//src/devices/i2c/lib/i2c-channel:i2c-channel-test",
+        "//src/devices/lib/bind:bind_tests",
+        "//src/devices/lib/dma-buffer/rust:tests",
+        "//src/devices/lib/dma-buffer/test:tests",
+        "//src/devices/lib/fidl-metadata/test:tests",
+        "//src/devices/lib/goldfish/pipe_io:tests",
+        "//src/devices/lib/io-buffer/tests:phys-iter-test",
+        "//src/devices/lib/synchronous-executor/test:tests",
+        "//src/devices/pci/bin/lspci:lspci-tests",
+        "//src/devices/power/bin/batteryutil:tests",
+        "//src/devices/radar/bin/radar-proxy:tests",
+        "//src/devices/radar/bin/radarutil:radarutil-test",
+        "//src/devices/radar/lib/vmo-manager:vmo-manager-test",
+        "//src/devices/registers/bin/register-util:tests",
+        "//src/devices/registers/testing/mock-registers:mock-registers-test-package",
+        "//src/devices/rtc/lib/rtc:fuchsia-rtc-test",
+        "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-next-rust-test",
+        "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-rust-test",
+        "//src/devices/testing/driver-unit-test/test:tests",
+        "//src/devices/testing/fake-bti/test:fake-bti-test",
+        "//src/devices/testing/fake-dma-buffer/test:tests",
+        "//src/devices/testing/fake-mmio-reg/test:tests",
+        "//src/devices/testing/fake-msi/test:tests",
+        "//src/devices/testing/fake-object/test:fake-object-test",
+        "//src/devices/testing/fake-resource/test:fake-resource-test",
+        "//src/devices/testing/mock-mmio-reg/test:tests",
+        "//src/devices/thermal/bin/fan-controller:tests",
+        "//src/devices/thermal/bin/thermal-cli:tests",
+        "//src/devices/usb/bin/lsusb:tests",
+        "//src/devices/usb/bin/usb-cli:tests",
+        "//src/devices/usb/lib/typec:tests",
+        "//src/devices/usb/usb-policy:tests",
+    ],
+)

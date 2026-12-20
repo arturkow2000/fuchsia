@@ -1,0 +1,14 @@
+{
+    "allowed_licenses": {
+        "GPL-2.0": [
+            {
+                "bug": "TODO: b/missing",
+                "description": "",
+                "paths": [
+                    "prebuilt/third_party/bazel/linux-x64",
+                    "prebuilt/third_party/bazel_oot/linux-x64"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,216 @@
+# Copyright 2020 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/config/compiler_config.gni")
+import("//build/config/zircon/standard.gni")
+import("//build/cpp/library_headers.gni")
+import("//build/info/info.gni")
+import("//build/toolchain/toolchain_environment.gni")
+import("//build/toolchain/zircon/zircon_toolchain_suite.gni")
+import("//build/zbi/kernel_cmdline.gni")
+import("//build/zircon/zircon_cpu.gni")
+import("//zircon/kernel/kernel_package.gni")
+import("//zircon/kernel/params.gni")
+
+declare_args() {
+  # Cause //zircon/kernel/phys:boot_tests to generate the phys boot tests
+  # for all supported CPUs, not just $target_cpu.
+  all_cpu_phys_boot_tests = false
+}
+
+arch_phys = "//zircon/kernel/arch/$zircon_cpu/phys"
+not_needed([ "arch_phys" ])  # Not used in all toolchains.
+
+if (current_toolchain == default_toolchain) {
+  # Default toolchain (current_cpu == "") just defines the phys environment.
+  foreach(cpu, standard_fuchsia_cpus) {
+    kernel_cpu = cpu
+    if (kernel_cpu == "x64") {
+      kernel_cpu = "x86"
+    }
+
+    zircon_toolchain_suite("kernel.phys_$cpu") {
+      cpu = cpu
+      os = "fuchsia"
+      environment = "kernel.phys"
+      with_shared = false
+      is_pic_default = true
+
+      toolchain_tags = [
+        "kernel",
+        "no-floating-point",
+        "standalone",
+      ]
+
+      configs = [ "//zircon/kernel/phys:phys_config" ]
+
+      # Always enable frame pointers. This works because frame_pointers
+      # is added as part of :phys_config below.
+      remove_common_configs = [ "//build/config:default_frame_pointers" ]
+
+      exclude_variant_tags = [
+        # There is no GCC toolchain for phys, only Clang.
+        "gcc",
+
+        # There is no possibility of fancy runtimes like ASan for phys.
+        "instrumentation-runtime",
+      ]
+
+      # Append the arch-specific lists.  The phys/phys.gni file in each arch
+      # subdirectory defines phys_* lists to append to the parameters.  Since
+      # this is evaluated in the default toolchain where current_cpu is not
+      # necessarily the same as the cpu we're defining for, import the right
+      # phys.gni file only into a local scope.
+      phys = {
+        import("//zircon/kernel/arch/$kernel_cpu/phys/phys.gni")
+      }
+      configs += phys.phys_configs
+      toolchain_tags += phys.phys_tags
+      exclude_variant_tags += phys.phys_exclude_variant_tags
+    }
+  }
+} else if (toolchain_environment == "kernel.phys") {
+  config("phys_config") {
+    configs = [
+      "//zircon/kernel/switch:standalone",
+      "//zircon/kernel/switch:warnings",
+      "//zircon/kernel/arch/$zircon_cpu:abi",
+      ":defines",
+
+      "//build/config:no-finite-loops",
+
+      # Don't emit extra code making static initializers thread-safe (we don't
+      # have threads or any of the corresponding library support.)
+      "//build/config/zircon:no_threadsafe_statics",
+
+      # All physmem code is inherently sensitive and in a position for
+      # any bug to be unusually dangerous.  So compile with minimal
+      # undefined behavior checking in all builds, regardless of variant.
+      "//build/config/zircon/instrumentation:ubsan-trap",
+    ]
+
+    # Always enable frame pointers.
+    configs += [ "//build/config:frame_pointers" ]
+  }
+}
+
+if (toolchain_environment == "kernel.phys" ||
+    toolchain_environment == "kernel.efi") {
+  # All the code gets built here in the phys environment.
+
+  group("phys_config_deps") {
+    deps = [
+      ":ubsan-runtime",
+      "//src/lib/trivial-allocator:panic-delete",
+    ]
+  }
+
+  group("phys_config_executable_deps") {
+  }
+
+  group("phys_config_link_deps") {
+  }
+
+  group("phys_config_source_deps") {
+  }
+
+  config("defines") {
+    # Always enable tests and asserts in phys code.
+    defines = [ "LK_DEBUGLEVEL=2" ]
+  }
+
+  compiler_config("load-pic") {
+    # ZBI executables can be loaded anywhere, so they are linked at 0.
+    linker_flags = [ "-defsym=PHYS_LOAD_ADDRESS=0" ]
+  }
+
+  # This is used implicitly by phys_executable() targets,
+  # including zbi_executable() targets.
+  group("phys_executable.deps") {
+    deps = [ "//zircon/kernel/phys/runtime" ]
+  }
+
+  source_set("boot-options") {
+    public = [ "include/phys/boot-options.h" ]
+
+    public_configs = [ ":includes" ]
+
+    sources = [ "boot-options.cc" ]
+
+    public_deps = [
+      # boot-options.h has #include <phys/runtime/early-boot.h>
+      "runtime:headers",
+      "//zircon/kernel/lib/ktl",
+    ]
+
+    deps = [
+      "//src/lib/zbitl",
+      "//zircon/kernel/lib/boot-options",
+      "//zircon/kernel/lib/libc",
+      "//zircon/system/ulib/explicit-memory",
+    ]
+  }
+
+  # This is linked into the special-case phys_executable() tests that
+  # are run directly as QEMU kernels.
+  source_set("qemu-header") {
+    deps = [ ":raw-header" ]
+    public_configs = [ "$arch_phys:qemu.config" ]
+  }
+
+  source_set("raw-header") {
+    sources = [ "raw-header.S" ]
+  }
+
+  # This is always in phys_config_deps, but it only does anything in a
+  # toolchain that enables ubsan, which will be via ubsan-custom since phys
+  # environments are standalone.
+  source_set("ubsan-runtime") {
+    visibility = [
+      ":phys_config_deps",
+      "//src/firmware/gigaboot/cpp:efi_config_deps",
+    ]
+    if (is_ubsan) {
+      sources = [ "ubsan-runtime.cc" ]
+      deps = [
+        "runtime:headers",
+        "//src/lib/ubsan-custom:handlers",
+        "//zircon/kernel/lib/boot-options",
+        "//zircon/kernel/lib/ktl",
+        "//zircon/kernel/lib/libc",
+      ]
+    }
+  }
+}
+
+config("includes") {
+  include_dirs = [ "include" ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [ "boot-shim:tests" ]
+  if (build_info_product != "bringup") {
+    # The following target includes tests that cannot be run on the bringup
+    # product.
+    deps += [ "lib:tests" ]
+  }
+}
+
+group("boot_tests") {
+  testonly = true
+  deps = [
+    "boot-shim:boot_tests",
+    "test",
+    "//zircon/kernel/phys/linuxboot-embed:boot_tests",
+    "//zircon/kernel/phys/linuxboot-runtime:boot_tests",
+  ]
+  if (all_cpu_phys_boot_tests) {
+    foreach(cpu, standard_fuchsia_cpus) {
+      deps += [ "test:$cpu" ]
+    }
+  }
+}
