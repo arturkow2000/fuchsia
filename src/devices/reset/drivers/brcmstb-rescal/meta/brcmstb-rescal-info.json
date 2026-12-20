@@ -1,0 +1,9 @@
+{
+    "short_description": "Broadcom PCIe/SATA resistor calibration",
+    "manufacturer": "Broadcom",
+    "families": [],
+    "models": [],
+    "areas": [
+        "Platform"
+    ]
+}
