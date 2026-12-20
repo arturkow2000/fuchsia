@@ -18,6 +18,9 @@ fuchsia_board_input_bundle(
     bootfs_driver_packages = [
         "//src/devices/board/drivers/rpi5",
         "//src/devices/gpio/drivers/brcmstb-gpio",
+        "//src/devices/pci/drivers/brcmstb-pcie",
+        "//src/devices/reset/drivers/brcmstb-rescal",
+        "//src/devices/reset/drivers/brcmstb-reset",
     ],
     version = build_info_version,
 )
@@ -47,6 +50,10 @@ fuchsia_board_configuration(
         "halt_on_panic": True,
     },
     partitions_configuration = "//boards/partitions/rpi5",
+    provided_features = [
+        # The PCI bus driver, for the root complexes the board driver publishes.
+        "fuchsia::bus_pci",
+    ],
     version = build_info_version,
     visibility = ["//boards:__pkg__"],
     zbi_extra_items = ["@gn_targets//boards/rpi5:kernel_cmdline_zbi"],

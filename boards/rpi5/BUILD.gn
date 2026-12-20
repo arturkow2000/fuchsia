@@ -22,6 +22,9 @@ group("rpi5.bazel_input") {
   deps = [
     ":kernel_cmdline_zbi.bazel_input",
     "//src/devices/gpio/drivers/brcmstb-gpio:package.bazel_input",
+    "//src/devices/pci/drivers/brcmstb-pcie:package.bazel_input",
+    "//src/devices/reset/drivers/brcmstb-rescal:package.bazel_input",
+    "//src/devices/reset/drivers/brcmstb-reset:package.bazel_input",
   ]
 }
 
