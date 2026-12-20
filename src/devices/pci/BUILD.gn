@@ -5,6 +5,7 @@
 group("drivers") {
   testonly = true
   deps = [
+    "drivers/brcmstb-pcie:package",
     "drivers/pci:bus-pci",
     "drivers/pci/test:pci_fake",
     "drivers/pciroot-banjo-adapter:component",

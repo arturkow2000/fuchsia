@@ -1,0 +1,9 @@
+{
+    "short_description": "Broadcom STB PCIe root complex",
+    "manufacturer": "Broadcom",
+    "families": [],
+    "models": [],
+    "areas": [
+        "PCI"
+    ]
+}

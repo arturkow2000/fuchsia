@@ -1,0 +1,49 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "brcmstb-pcie",
+    include: [ "driver/platform-device.shard.cml" ],
+    program: {
+        binary: "driver/brcmstb-pcie.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.pci.root.RootService" },
+        { service: "fuchsia.hardware.pci.root.ConfigService" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            primary: true,
+            bind: { compat: "brcm,bcm2712-pcie" },
+        },
+
+        // The resistor calibration, run before the link is brought up.
+        {
+            name: "rescal",
+            service: "fuchsia.hardware.reset.Service",
+            bind: { match_name: true },
+        },
+
+        // The reset of the bridge between the CPU and the link.
+        {
+            name: "bridge",
+            service: "fuchsia.hardware.reset.Service",
+            bind: { match_name: true },
+        },
+
+        // To hand out the outbound windows to the PCI bus driver.
+        { protocol: "fuchsia.kernel.MmioResource" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.pci.root.RootService",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.pci.root.ConfigService",
+            from: "self",
+        },
+    ],
+}

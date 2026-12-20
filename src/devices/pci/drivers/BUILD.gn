@@ -8,4 +8,8 @@ group("tests") {
     "pci:tests",
     "pciroot-banjo-adapter:tests",
   ]
+
+  if (target_cpu == "arm64") {
+    deps += [ "brcmstb-pcie:tests" ]
+  }
 }
