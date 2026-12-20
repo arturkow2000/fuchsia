@@ -1,0 +1,31 @@
+[
+    {
+        "node": "pdev",
+        "tests": [
+            {
+                "name": "Match",
+                "expected": "match",
+                "device": {
+                    "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE",
+                    "fuchsia.COMPATIBLE": "\"brcm,bcm7445-gpio\""
+                }
+            },
+            {
+                "name": "MatchAlwaysOn",
+                "expected": "match",
+                "device": {
+                    "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE",
+                    "fuchsia.COMPATIBLE": "\"brcm,brcmstb-gpio\""
+                }
+            },
+            {
+                "name": "WrongCompatible",
+                "expected": "abort",
+                "device": {
+                    "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE",
+                    "fuchsia.COMPATIBLE": "\"brcm,bcm2712c0-pinctrl\""
+                }
+            }
+        ]
+    }
+]

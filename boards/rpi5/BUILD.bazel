@@ -17,6 +17,7 @@ fuchsia_board_input_bundle(
     name = "drivers",
     bootfs_driver_packages = [
         "//src/devices/board/drivers/rpi5",
+        "//src/devices/gpio/drivers/brcmstb-gpio",
     ],
     version = build_info_version,
 )

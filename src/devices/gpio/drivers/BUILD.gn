@@ -11,6 +11,9 @@ group("tests") {
   ]
 
   if (target_cpu == "arm64") {
-    deps += [ "aml-gpio:tests" ]
+    deps += [
+      "aml-gpio:tests",
+      "brcmstb-gpio:tests",
+    ]
   }
 }

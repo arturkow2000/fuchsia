@@ -1,0 +1,9 @@
+{
+    "short_description": "Broadcom STB GPIO controller",
+    "manufacturer": "Broadcom",
+    "families": [],
+    "models": [],
+    "areas": [
+        "GPIO"
+    ]
+}

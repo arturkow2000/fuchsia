@@ -19,7 +19,10 @@ bazel_board_configuration("rpi5") {
 
 # GN-built inputs consumed by the Bazel board configuration.
 group("rpi5.bazel_input") {
-  deps = [ ":kernel_cmdline_zbi.bazel_input" ]
+  deps = [
+    ":kernel_cmdline_zbi.bazel_input",
+    "//src/devices/gpio/drivers/brcmstb-gpio:package.bazel_input",
+  ]
 }
 
 kernel_cmdline("kernel_cmdline") {

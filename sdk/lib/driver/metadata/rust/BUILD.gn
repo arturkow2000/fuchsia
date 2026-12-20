@@ -43,6 +43,7 @@ rustc_library("rust") {
     ":*",
     "//sdk/lib/driver/platform-device/rust:*",
     "//src/devices/adc/drivers/aml-saradc:*",
+    "//src/devices/gpio/drivers/brcmstb-gpio:*",
     "//src/devices/spi/drivers/dw-spi:*",
     "//src/devices/tests/v2/devicetree-config:*",
     "//vendor/google/*",

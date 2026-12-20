@@ -139,6 +139,7 @@
 //src/devices/driver-lab/testing:sample_driver
 //src/devices/driver-lab:driver
 //src/devices/gpio/drivers/aml-gpio:bazel_package.bazel_build
+//src/devices/gpio/drivers/brcmstb-gpio:brcmstb-gpio-driver
 //src/devices/gpio/drivers/gpio:gpio-driver
 //src/devices/gpio/drivers/ti-tca6408a:ti-tca6408a-driver
 //src/devices/hrtimer/drivers/aml-hrtimer:aml-hrtimer-driver

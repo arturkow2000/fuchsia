@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+composite brcmstb_gpio;
+
+using fuchsia;
+
+primary parent "pdev" {
+  // The main GPIO controller lists "brcm,bcm7445-gpio" first, and the always-on one only
+  // "brcm,brcmstb-gpio".
+  accept fuchsia.COMPATIBLE {
+    "brcm,bcm7445-gpio",
+    "brcm,brcmstb-gpio",
+  }
+}
