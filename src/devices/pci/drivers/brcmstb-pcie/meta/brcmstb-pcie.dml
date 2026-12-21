@@ -33,8 +33,20 @@
             bind: { match_name: true },
         },
 
+        // The MSI controller, a MIP (brcm,bcm2712-mip), if the controller's `msi-parent` is one:
+        // its registers. The interrupts of its MSIs come from the IRQ resource.
+        {
+            name: "mip",
+            service: "fuchsia.hardware.platform.device.Service",
+            availability: "optional",
+            bind: { match_name: true },
+        },
+
         // To hand out the outbound windows to the PCI bus driver.
         { protocol: "fuchsia.kernel.MmioResource" },
+
+        // To create the interrupts of the MIP's MSIs.
+        { protocol: "fuchsia.kernel.IrqResource" },
     ],
     expose: [
         {

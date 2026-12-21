@@ -17,6 +17,11 @@ parent "bridge" {
   fuchsia.NAME == "bridge";
 }
 
+optional parent "mip" {
+  fuchsia.Service == "fuchsia.hardware.platform.device.Service";
+  fuchsia.NAME == "mip";
+}
+
 parent "rescal" {
   fuchsia.Service == "fuchsia.hardware.reset.Service";
   fuchsia.NAME == "rescal";

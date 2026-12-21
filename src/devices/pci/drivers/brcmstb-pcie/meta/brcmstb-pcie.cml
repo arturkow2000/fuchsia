@@ -20,7 +20,12 @@
         { service: "fuchsia.hardware.pci.root.ConfigService" },
     ],
     use: [
+        { protocol: "fuchsia.kernel.IrqResource" },
         { protocol: "fuchsia.kernel.MmioResource" },
+        {
+            service: "fuchsia.hardware.platform.device.Service",
+            availability: "optional",
+        },
         { service: "fuchsia.hardware.reset.Service" },
     ],
     expose: [

@@ -130,6 +130,10 @@ zx::result<Metadata> ParseMetadata(const fuchsia_driver_metadata::Dictionary& di
   std::optional<std::vector<Range>> ranges;
   std::optional<std::vector<Range>> dma_ranges;
   std::optional<uint32_t> max_link_speed;
+  std::optional<int64_t> msi_address;
+  std::optional<int64_t> msi_offset;
+  std::optional<int64_t> msi_count;
+  std::optional<int64_t> msi_interrupt;
   for (const fuchsia_driver_metadata::DictionaryEntry& entry :
        dictionary.entries().value_or(std::vector<fuchsia_driver_metadata::DictionaryEntry>{})) {
     const std::string& key = entry.key();
@@ -151,6 +155,21 @@ zx::result<Metadata> ParseMetadata(const fuchsia_driver_metadata::Dictionary& di
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
       max_link_speed = static_cast<uint32_t>(value.int64().value());
+    } else if (key == kMsiAddressKey || key == kMsiOffsetKey || key == kMsiCountKey ||
+               key == kMsiInterruptKey) {
+      if (value.Which() != fuchsia_driver_metadata::DictionaryValue::Tag::kInt64) {
+        fdf::error("{} is not an integer", key);
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+      if (key == kMsiAddressKey) {
+        msi_address = value.int64().value();
+      } else if (key == kMsiOffsetKey) {
+        msi_offset = value.int64().value();
+      } else if (key == kMsiCountKey) {
+        msi_count = value.int64().value();
+      } else {
+        msi_interrupt = value.int64().value();
+      }
     } else {
       fdf::warn("Ignoring metadata entry {}", key);
     }
@@ -162,10 +181,40 @@ zx::result<Metadata> ParseMetadata(const fuchsia_driver_metadata::Dictionary& di
       return zx::error(ZX_ERR_NOT_FOUND);
     }
   }
+
+  std::optional<MsiMetadata> msi;
+  if (msi_address || msi_offset || msi_count || msi_interrupt) {
+    if (!msi_address || !msi_offset || !msi_count || !msi_interrupt) {
+      fdf::error("{}, {}, {} and {} are not all set", kMsiAddressKey, kMsiOffsetKey, kMsiCountKey,
+                 kMsiInterruptKey);
+      return zx::error(ZX_ERR_NOT_FOUND);
+    }
+    // The MIP has a bit for each MSI in its registers, the offset included.
+    constexpr int64_t kMsis = kMipMsiCount;
+    if (*msi_offset < 0 || *msi_offset > kMsis || *msi_count <= 0 ||
+        *msi_count > kMsis - *msi_offset) {
+      fdf::error("{} MSIs from {} don't fit in the {} of the MIP", *msi_count, *msi_offset,
+                 kMipMsiCount);
+      return zx::error(ZX_ERR_INVALID_ARGS);
+    }
+    if (*msi_interrupt < 0 ||
+        *msi_interrupt > std::numeric_limits<uint32_t>::max() - *msi_count + 1) {
+      fdf::error("{} is not an interrupt", kMsiInterruptKey);
+      return zx::error(ZX_ERR_INVALID_ARGS);
+    }
+    msi = MsiMetadata{
+        .address = static_cast<uint64_t>(*msi_address),
+        .offset = static_cast<uint32_t>(*msi_offset),
+        .count = static_cast<uint32_t>(*msi_count),
+        .interrupt = static_cast<uint32_t>(*msi_interrupt),
+    };
+  }
+
   return zx::ok(Metadata{
       .ranges = std::move(*ranges),
       .dma_ranges = std::move(*dma_ranges),
       .max_link_speed = max_link_speed,
+      .msi = msi,
   });
 }
 
@@ -309,6 +358,31 @@ void ConfigureRootPort(fdf::MmioBuffer& mmio, const Range& bar_window) {
   RootPortPrefetchableLimitUpper::Get().FromValue(0).WriteTo(&mmio);
 }
 
+zx::result<> SetMsixEntry(zx::vmo table, uint64_t table_offset, uint32_t index, uint64_t address,
+                          uint32_t data, uint32_t cache_policy) {
+  uint64_t offset;
+  if (!table.is_valid() || __builtin_mul_overflow(uint64_t{index}, kMsixEntrySize, &offset) ||
+      __builtin_add_overflow(offset, table_offset, &offset)) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  zx::result entry =
+      fdf::MmioBuffer::Create(offset, kMsixEntrySize, std::move(table), cache_policy);
+  if (entry.is_error()) {
+    return entry.take_error();
+  }
+  // As `MsixInterruptDispatcherImpl`: the vector is masked while it changes.
+  fdf::MmioBuffer& mmio = entry.value();
+  MsixVectorControl::Get().ReadFrom(&mmio).set_masked(true).WriteTo(&mmio);
+  MsixMessageAddress::Get().FromValue(0).set_address(static_cast<uint32_t>(address)).WriteTo(&mmio);
+  MsixMessageUpperAddress::Get()
+      .FromValue(0)
+      .set_address(static_cast<uint32_t>(address >> 32))
+      .WriteTo(&mmio);
+  MsixMessageData::Get().FromValue(0).set_data(data).WriteTo(&mmio);
+  MsixVectorControl::Get().ReadFrom(&mmio).set_masked(false).WriteTo(&mmio);
+  return zx::ok();
+}
+
 zx::result<> BrcmstbPcie::Start(fdf::DriverContext context) {
   name_ = context.node_name().value_or("pcie").substr(0, kMaxNameLength);
   std::unique_ptr<fdf::Namespace> incoming = context.take_incoming();
@@ -347,6 +421,14 @@ zx::result<> BrcmstbPcie::Start(fdf::DriverContext context) {
   }
   metadata_ = std::move(metadata.value());
 
+  if (metadata_.msi) {
+    if (zx::result result = InitMip(*incoming); result.is_error()) {
+      return result.take_error();
+    }
+  } else {
+    fdf::warn("No MSI controller, the devices get no MSIs");
+  }
+
   for (auto [reset, name] : {std::pair(&rescal_, "rescal"), std::pair(&bridge_, "bridge")}) {
     zx::result client = incoming->Connect<fuchsia_hardware_reset::Service::Reset>(name);
     if (client.is_error()) {
@@ -375,7 +457,7 @@ zx::result<> BrcmstbPcie::Start(fdf::DriverContext context) {
     return bar_window.take_error();
   }
   bar_window_ = bar_window.value();
-  // MSIs are not supported yet, and the I/O space is not supported.
+  // The MSIs come from the MIP rather than the kernel, and the I/O space is not supported.
   root_host_.emplace(zx::unowned_resource(), mmio_resource_.borrow(), zx::unowned_resource(),
                      PCI_ADDRESS_SPACE_MEMORY);
   if (zx::result result = root_host_->AddMmioRange(bar_window_.cpu_base, bar_window_.size);
@@ -648,6 +730,53 @@ zx::result<> BrcmstbPcie::MdioWrite(uint8_t port, uint8_t reg, uint16_t data) {
   return zx::ok();
 }
 
+zx::result<> BrcmstbPcie::InitMip(fdf::Namespace& incoming) {
+  zx::result client =
+      incoming.Connect<fuchsia_hardware_platform_device::Service::Device>(kMipParentName);
+  if (client.is_error()) {
+    fdf::error("Failed to connect to the MIP: {}", client);
+    return client.take_error();
+  }
+  fdf::PDev pdev(std::move(client.value()));
+
+  zx::result mmio = pdev.MapMmio(0);
+  if (mmio.is_error()) {
+    fdf::error("Failed to map the MIP registers: {}", mmio);
+    return mmio.take_error();
+  }
+
+  zx::result irq_resource = incoming.Connect<fuchsia_kernel::IrqResource>();
+  if (irq_resource.is_error()) {
+    fdf::error("Failed to connect to the IRQ resource: {}", irq_resource);
+    return irq_resource.take_error();
+  }
+  fidl::WireResult irq_resource_result = fidl::WireCall(irq_resource.value())->Get();
+  if (!irq_resource_result.ok()) {
+    fdf::error("Failed to get the IRQ resource: {}", irq_resource_result.status_string());
+    return zx::error(irq_resource_result.status());
+  }
+  const zx::resource& resource = irq_resource_result.value().resource;
+
+  // The MIP raises an edge for each MSI.
+  std::vector<zx::interrupt> interrupts;
+  for (uint32_t msi = 0; msi < metadata_.msi->count; msi++) {
+    const uint32_t vector = metadata_.msi->interrupt + msi;
+    zx::interrupt interrupt;
+    if (zx_status_t status =
+            zx::interrupt::create(resource, vector, ZX_INTERRUPT_MODE_EDGE_HIGH, &interrupt);
+        status != ZX_OK) {
+      fdf::error("Failed to create interrupt {} of MSI {}: {}", vector, msi,
+                 zx_status_get_string(status));
+      return zx::error(status);
+    }
+    interrupts.push_back(std::move(interrupt));
+  }
+  mip_.emplace(std::move(mmio.value()), std::move(interrupts), metadata_.msi->address,
+               metadata_.msi->offset);
+  mip_->Init();
+  return zx::ok();
+}
+
 zx::result<> BrcmstbPcie::Serve(std::vector<fuchsia_driver_framework::Offer>& offers) {
   fuchsia_hardware_pci_root::RootService::InstanceHandler root_handler({
       .root = root_bindings_.CreateHandler(this, dispatcher(), fidl::kIgnoreBindingClosure),
@@ -749,14 +878,113 @@ void BrcmstbPcie::GetAddressSpace(GetAddressSpaceRequestView request,
 
 void BrcmstbPcie::AllocateMsi(AllocateMsiRequestView request,
                               AllocateMsiCompleter::Sync& completer) {
-  // TODO: Allocate the MSIs through the MSI controller
-  // (brcm,bcm2712-mip).
-  completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  if (!mip_) {
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+    return;
+  }
+  // `can_target_64bit` is ignored: the MSI address is the MIP's, and the PCI bus driver refuses it
+  // itself for the devices that can only write to 32-bit addresses.
+  const uint32_t count = request->msi_count;
+  zx::result first = mip_->Allocate(count);
+  if (first.is_error()) {
+    fdf::error("Failed to allocate {} MSIs: {}", count, first);
+    completer.ReplyError(first.status_value());
+    return;
+  }
+
+  // The PCI bus driver holds the allocation as a handle, which it closes when it disables the MSIs
+  // of the device: hand it one end of an event pair, and release the MSIs when it's closed.
+  zx::eventpair peer;
+  zx::eventpair allocation;
+  zx_info_handle_basic_t info{};
+  zx_status_t status = zx::eventpair::create(0, &peer, &allocation);
+  if (status == ZX_OK) {
+    status = allocation.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
+  }
+  if (status != ZX_OK) {
+    mip_->Free(first.value(), count);
+    completer.ReplyError(status);
+    return;
+  }
+  const zx_koid_t koid = info.koid;
+  auto wait = std::make_unique<async::WaitOnce>(peer.get(), ZX_EVENTPAIR_PEER_CLOSED);
+  status =
+      wait->Begin(dispatcher(), [this, koid](async_dispatcher_t*, async::WaitOnce*,
+                                             zx_status_t wait_status, const zx_packet_signal_t*) {
+        if (wait_status != ZX_OK) {
+          // The driver is stopping.
+          return;
+        }
+        auto allocation = msi_allocations_.find(koid);
+        mip_->Free(allocation->second.first, allocation->second.count);
+        msi_allocations_.erase(allocation);
+      });
+  if (status != ZX_OK) {
+    mip_->Free(first.value(), count);
+    completer.ReplyError(status);
+    return;
+  }
+  msi_allocations_.emplace(koid, MsiAllocation{
+                                     .first = first.value(),
+                                     .count = count,
+                                     .peer = std::move(peer),
+                                     .wait = std::move(wait),
+                                 });
+
+  completer.ReplySuccess(zx::handle(allocation.release()),
+                         fuchsia_hardware_pci_root::wire::MsiAllocationInfo{
+                             .target_addr = mip_->address(),
+                             .target_data = mip_->data(first.value()),
+                             .irq_count = count,
+                         });
 }
 
 void BrcmstbPcie::GetMsiHandle(GetMsiHandleRequestView request,
                                GetMsiHandleCompleter::Sync& completer) {
-  completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  if (!mip_) {
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+    return;
+  }
+  zx_info_handle_basic_t info{};
+  if (!request->allocation.is_valid() ||
+      request->allocation.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr) !=
+          ZX_OK) {
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
+  auto allocation = msi_allocations_.find(info.koid);
+  if (allocation == msi_allocations_.end()) {
+    completer.ReplyError(ZX_ERR_NOT_FOUND);
+    return;
+  }
+  if (request->msi_id >= allocation->second.count) {
+    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+    return;
+  }
+  const uint32_t msi = allocation->second.first + request->msi_id;
+
+  if (request->options == ZX_MSI_MODE_MSI_X) {
+    if (zx::result result = SetMsixEntry(std::move(request->cfg_vmo), request->cfg_offset,
+                                         request->msi_id, mip_->address(), mip_->data(msi));
+        result.is_error()) {
+      fdf::error("Failed to set MSI-X entry {}: {}", request->msi_id, result);
+      completer.ReplyError(result.status_value());
+      return;
+    }
+  } else if (request->options != 0) {
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
+  // An MSI capability needs no setup: the PCI bus driver programmed it with the address and the
+  // data of the first MSI, and the device adds the number of the message to the data. Its
+  // vectors can't be masked individually.
+
+  zx::result interrupt = mip_->GetInterrupt(msi);
+  if (interrupt.is_error()) {
+    completer.ReplyError(interrupt.status_value());
+    return;
+  }
+  completer.ReplySuccess(std::move(interrupt.value()));
 }
 
 zx::result<std::optional<uint32_t>> BrcmstbPcie::MapConfig(

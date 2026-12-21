@@ -26,12 +26,15 @@ source_set("common") {
   sources = [
     "brcmstb-pcie.cc",
     "brcmstb-pcie.h",
+    "mip.cc",
+    "mip.h",
     "registers.h",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
     "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
     "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/mmio/cpp",
     "//src/devices/pci/lib/pci",

@@ -19,5 +19,26 @@
                 }
             }
         ]
+    },
+    {
+        "node": "mip",
+        "tests": [
+            {
+                "name": "Match",
+                "expected": "match",
+                "device": {
+                    "fuchsia.Service": "\"fuchsia.hardware.platform.device.Service\"",
+                    "fuchsia.NAME": "\"mip\""
+                }
+            },
+            {
+                "name": "WrongName",
+                "expected": "abort",
+                "device": {
+                    "fuchsia.Service": "\"fuchsia.hardware.platform.device.Service\"",
+                    "fuchsia.NAME": "\"rescal\""
+                }
+            }
+        ]
     }
 ]

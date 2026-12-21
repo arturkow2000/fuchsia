@@ -9,16 +9,24 @@
 #include <fidl/fuchsia.hardware.pci.root/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.pci.root/cpp/wire.h>
 #include <fidl/fuchsia.hardware.reset/cpp/wire.h>
+#include <lib/async/cpp/wait.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/pci/root_host.h>
 #include <lib/zx/bti.h>
+#include <lib/zx/eventpair.h>
 #include <lib/zx/resource.h>
 #include <lib/zx/result.h>
+#include <lib/zx/vmo.h>
+#include <zircon/types.h>
 
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include "src/devices/pci/drivers/brcmstb-pcie/mip.h"
 
 namespace brcmstb_pcie {
 
@@ -34,6 +42,18 @@ inline constexpr char kDmaRangesKey[] = "dma-ranges";
 // The key of the highest link speed (generation) in the dictionary metadata (optional): the
 // devicetree `max-link-speed`.
 inline constexpr char kMaxLinkSpeedKey[] = "max-link-speed";
+// The keys of the MSI controller, a MIP, in the dictionary metadata (optional, all or none): the
+// PCI address that the devices write their MSIs to, the data of the first MSI, the number of MSIs,
+// and the GIC interrupt of the first MSI (MSI n raises interrupt `msi-interrupt` + n).
+inline constexpr char kMsiAddressKey[] = "msi-address";
+inline constexpr char kMsiOffsetKey[] = "msi-offset";
+inline constexpr char kMsiCountKey[] = "msi-count";
+inline constexpr char kMsiInterruptKey[] = "msi-interrupt";
+
+// The composite parent of the MIP, a platform device with its registers (MMIO 0). It has no
+// interrupts: the driver creates those of the MSIs from the IRQ resource, as a platform device
+// can't have 64 interrupts (it gets a node property for each).
+inline constexpr char kMipParentName[] = "mip";
 
 // The space code of a window (bits 24-25 of `phys.hi`).
 enum class AddressSpace : uint8_t {
@@ -55,6 +75,20 @@ struct Range {
   bool operator==(const Range&) const = default;
 };
 
+// The MSI controller of the root complex, a MIP (see `Mip`).
+struct MsiMetadata {
+  // The PCI address that the devices write their MSIs to.
+  uint64_t address;
+  // The data of the first MSI.
+  uint32_t offset;
+  // The number of MSIs.
+  uint32_t count;
+  // The GIC interrupt of the first MSI.
+  uint32_t interrupt;
+
+  bool operator==(const MsiMetadata&) const = default;
+};
+
 // The devicetree properties of the controller, passed by the board driver.
 struct Metadata {
   // The outbound windows, through which the CPU reaches the devices.
@@ -63,6 +97,8 @@ struct Metadata {
   std::vector<Range> dma_ranges;
   // The highest link speed, if limited.
   std::optional<uint32_t> max_link_speed;
+  // The MSI controller, if the devices can use MSIs.
+  std::optional<MsiMetadata> msi;
 
   bool operator==(const Metadata&) const = default;
 };
@@ -99,19 +135,29 @@ zx::result<zx_paddr_t> PciToCpu(const Range& window, uint64_t pci_address, uint6
 // prefetchable window.
 void ConfigureRootPort(fdf::MmioBuffer& mmio, const Range& bar_window);
 
+// Points the entry `index` of the MSI-X table at `table_offset` in `table` at `address` with
+// `data`, and unmasks it, as the kernel does for the MSIs it allocates. `table` is mapped with
+// `cache_policy`, which the PCI bus driver has set already.
+zx::result<> SetMsixEntry(zx::vmo table, uint64_t table_offset, uint32_t index, uint64_t address,
+                          uint32_t data, uint32_t cache_policy = ZX_CACHE_POLICY_UNCACHED_DEVICE);
+
 // Driver for the root complex of the Broadcom STB PCIe controller (brcm,bcm2712-pcie).
 //
 // It serves `fuchsia.hardware.pci.root` for the PCI bus driver. The configuration space isn't
 // memory mapped as ECAM: the driver serves the accesses through `Config`.
 //
 // The board driver passes:
-// - the registers of the controller ("pcie" MMIO),
+// - the registers of the controller (MMIO 0),
 // - the BTI of the devices behind it (BTI 0),
 // - the windows and the link speed (the dictionary metadata, see `Metadata`),
-// - the resistor calibration ("rescal") and the bridge reset ("bridge") as composite parents.
+// - the resistor calibration ("rescal") and the bridge reset ("bridge") as composite parents,
+// - optionally, its MSI controller, a MIP: its platform device as a composite parent
+//   (`kMipParentName`), and its MSI address, data, number of MSIs and first interrupt (the
+//   dictionary metadata).
 //
-// The bring-up follows Linux's `pcie-brcmstb.c` for the BCM2712. MSIs and legacy interrupts are not
-// supported yet.
+// The bring-up follows Linux's `pcie-brcmstb.c` for the BCM2712. The driver allocates the MSIs
+// itself, from the MIP, rather than from the kernel: the GIC of the BCM2712 has no MSI frame.
+// Legacy interrupts are not supported yet.
 //
 // Only RP1 behind PCIe2 of the Raspberry Pi 5 is supported: the driver fails to start if another
 // device is on the link. The PCI bus driver relies on firmware to set up the bridges and doesn't
@@ -163,6 +209,9 @@ class BrcmstbPcie : public fdf::DriverBase2,
   zx::result<> StartLink();
   // Checks that the device on the link is RP1, with 32-bit BARs only.
   zx::result<> CheckDownstreamDevice();
+  // Sets up the MIP from its platform device and the IRQ resource in `incoming`, and
+  // `metadata_.msi`.
+  zx::result<> InitMip(fdf::Namespace& incoming);
   // Writes `data` to the PHY register `reg` of `port`.
   zx::result<> MdioWrite(uint8_t port, uint8_t reg, uint16_t data);
 
@@ -191,6 +240,22 @@ class BrcmstbPcie : public fdf::DriverBase2,
   fidl::WireSyncClient<fuchsia_hardware_reset::Reset> bridge_;
   // Hands out `bar_window_`, at its CPU addresses.
   std::optional<PciRootHost> root_host_;
+
+  // The MSIs that the PCI bus driver allocated for a device.
+  struct MsiAllocation {
+    // The first MSI, and the number of MSIs.
+    uint32_t first;
+    uint32_t count;
+    // The peer of the handle that the PCI bus driver holds for the allocation, and the wait for its
+    // closing, which releases the MSIs.
+    zx::eventpair peer;
+    std::unique_ptr<async::WaitOnce> wait;
+  };
+
+  // The MSI controller, if the devices can use MSIs.
+  std::optional<Mip> mip_;
+  // The allocations, by the koid of the handle that the PCI bus driver holds.
+  std::map<zx_koid_t, MsiAllocation> msi_allocations_;
 
   fidl::ServerBindingGroup<fuchsia_hardware_pci_root::Root> root_bindings_;
   fdf::ServerBindingGroup<fuchsia_hardware_pci_root::Config> config_bindings_;

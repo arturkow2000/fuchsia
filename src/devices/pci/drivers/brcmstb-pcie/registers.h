@@ -406,6 +406,67 @@ class ExtCfgIndex : public hwreg::RegisterBase<ExtCfgIndex, uint32_t> {
   static auto Get() { return hwreg::RegisterAddr<ExtCfgIndex>(0x9000); }
 };
 
+// The registers of the MIP (brcm,bcm2712-mip), the MSI controller of PCIe1 and PCIe2 on the
+// BCM2712, from Linux's `drivers/irqchip/irq-bcm2712-mip.c`. They come in pairs with a bit per MSI:
+// MSIs 0 to 31 in the first one (`index` 0), 32 to 63 in the second one (`index` 1).
+
+// The number of MSIs of a MIP.
+inline constexpr uint32_t kMipMsiCount = 64;
+// The number of MSIs in each register of a pair.
+inline constexpr uint32_t kMipMsisPerRegister = 32;
+
+// Whether the MSIs are edges (set) or levels for the host (`MIP_INT_CFGL_HOST` and
+// `MIP_INT_CFGH_HOST`).
+class MipHostEdge : public hwreg::RegisterBase<MipHostEdge, uint32_t> {
+ public:
+  DEF_FIELD(31, 0, msis);
+  static auto Get(uint32_t index) { return hwreg::RegisterAddr<MipHostEdge>(0x20 + index * 0x10); }
+};
+
+// Which MSIs are masked for the host (`MIP_INT_MASKL_HOST` and `MIP_INT_MASKH_HOST`).
+class MipHostMask : public hwreg::RegisterBase<MipHostMask, uint32_t> {
+ public:
+  DEF_FIELD(31, 0, msis);
+  static auto Get(uint32_t index) { return hwreg::RegisterAddr<MipHostMask>(0x40 + index * 0x10); }
+};
+
+// Which MSIs are masked for the VPU (`MIP_INT_MASKL_VPU` and `MIP_INT_MASKH_VPU`).
+class MipVpuMask : public hwreg::RegisterBase<MipVpuMask, uint32_t> {
+ public:
+  DEF_FIELD(31, 0, msis);
+  static auto Get(uint32_t index) { return hwreg::RegisterAddr<MipVpuMask>(0x60 + index * 0x10); }
+};
+
+// An entry of the MSI-X table of a device (PCI Local Bus r3.0, 6.8.2). The offsets are from the
+// start of the entry.
+
+// The size of an entry.
+inline constexpr uint64_t kMsixEntrySize = 16;
+
+class MsixMessageAddress : public hwreg::RegisterBase<MsixMessageAddress, uint32_t> {
+ public:
+  DEF_FIELD(31, 0, address);
+  static auto Get() { return hwreg::RegisterAddr<MsixMessageAddress>(0x0); }
+};
+
+class MsixMessageUpperAddress : public hwreg::RegisterBase<MsixMessageUpperAddress, uint32_t> {
+ public:
+  DEF_FIELD(31, 0, address);
+  static auto Get() { return hwreg::RegisterAddr<MsixMessageUpperAddress>(0x4); }
+};
+
+class MsixMessageData : public hwreg::RegisterBase<MsixMessageData, uint32_t> {
+ public:
+  DEF_FIELD(31, 0, data);
+  static auto Get() { return hwreg::RegisterAddr<MsixMessageData>(0x8); }
+};
+
+class MsixVectorControl : public hwreg::RegisterBase<MsixVectorControl, uint32_t> {
+ public:
+  DEF_BIT(0, masked);
+  static auto Get() { return hwreg::RegisterAddr<MsixVectorControl>(0xc); }
+};
+
 }  // namespace brcmstb_pcie
 
 #endif  // SRC_DEVICES_PCI_DRIVERS_BRCMSTB_PCIE_REGISTERS_H_

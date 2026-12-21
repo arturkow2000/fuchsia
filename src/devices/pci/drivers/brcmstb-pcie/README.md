@@ -56,6 +56,33 @@ PCI addresses `0x0` and up.
 The 64-bit prefetchable outbound window is still programmed in the controller, as Linux does, but
 isn't handed out.
 
+## MSIs
+
+The MSIs of PCIe2 go to a MIP (`brcm,bcm2712-mip`, the controller's `msi-parent`), which turns
+them into GIC SPIs: a device writes the data of MSI n to the MIP's address, a PCI address that an
+inbound window (the last `dma-ranges` entry) maps to the MIP's registers. The GIC of the BCM2712 has
+no MSI frame, so the kernel can't allocate MSIs, and the driver runs the MIP itself, as Linux's
+`irq-bcm2712-mip.c` does. The board driver passes the MIP's platform device, with its registers, as
+the `mip` composite parent, and its devicetree properties in the metadata, the GIC interrupt of its
+first MSI included (see the comment of `BrcmstbPcie`).
+
+The driver creates the interrupts of the MSIs itself, from `fuchsia.kernel.IrqResource`, as the
+PCI root drivers of crosvm and virt do. The platform bus can't pass them: a platform device has at
+most 64 interrupts (`fuchsia.hardware.platform.bus/MAX_IRQ`), and it gets a node property for each,
+on top of its own, so the 64 MSIs of a MIP exceed the 64 properties of a node
+(`fuchsia.driver.framework/MAX_PROPERTY_COUNT`), and the platform device fails to be added.
+
+* `AllocateMsi` reserves MSIs of the MIP, and hands out one end of an event pair as the
+  allocation, rather than a kernel MSI allocation. The bus driver closes it when it disables the
+  MSIs of the device, which releases them.
+* `GetMsiHandle` hands out the GIC interrupt of the MSI. For MSI-X, it also sets the entry of the
+  device's MSI-X table and unmasks it, as the kernel does for its MSIs. For MSI, the bus driver has
+  set the capability up already.
+
+Unlike the kernel's MSIs, the interrupts can't be masked in the device: they're masked in the GIC
+only. They're edges, so an MSI that the device sends while its interrupt is being handled is
+latched by the GIC rather than lost.
+
 ## What doesn't work
 
 * Other devices, PCIe switches, and devices with 64-bit or prefetchable BARs. This rules out
@@ -63,8 +90,7 @@ isn't handed out.
   bridge windows, and to translate addresses (for example with the offset of the window in the
   result of `GetAddressSpace`). It needs more research, and may be known or worked on upstream.
 * Hot-plug. The bus driver doesn't support it either.
-* MSIs and MSI-Xs. On PCIe2, they go to the MIP interrupt controller (`brcm,bcm2712-mip`). The
-  driver can implement `AllocateMsi` and `GetMsiHandle` with it, without kernel support.
+* MSIs without a MIP: PCIe0 has an MSI controller of its own instead.
 * Legacy interrupts.
 * DMA. The devices see RAM at `0x10_0000_0000` (the inbound windows), but the BTI hands out CPU
   addresses.
