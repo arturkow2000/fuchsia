@@ -12,6 +12,7 @@ group("tests") {
 
 devicetree_visitor("reset-visitor") {
   sources = [
+    "reset-visitor-registration.cc",
     "reset-visitor.cc",
     "reset-visitor.h",
   ]
@@ -23,6 +24,8 @@ devicetree_visitor("reset-visitor") {
     "//sdk/lib/driver/devicetree/visitors:multivisitor",
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.reset",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",

@@ -2,13 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "reset-visitor.h"
+#include "lib/driver/devicetree/visitors/drivers/reset/reset-visitor.h"
 
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_properties.h>
 #include <lib/driver/devicetree/visitors/common-types.h>
 #include <lib/driver/devicetree/visitors/multivisitor.h>
-#include <lib/driver/devicetree/visitors/registration.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <zircon/assert.h>
 
@@ -177,5 +176,3 @@ zx::result<> ResetVisitor::FinalizeNode(fdf_devicetree::Node& node) {
 }
 
 }  // namespace reset_dt
-
-REGISTER_DEVICETREE_VISITOR(reset_dt::ResetVisitor);
