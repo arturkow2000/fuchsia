@@ -1,0 +1,9 @@
+{
+    "short_description": "Raspberry Pi RP1 I/O controller",
+    "manufacturer": "Raspberry Pi",
+    "families": [],
+    "models": [],
+    "areas": [
+        "Platform"
+    ]
+}

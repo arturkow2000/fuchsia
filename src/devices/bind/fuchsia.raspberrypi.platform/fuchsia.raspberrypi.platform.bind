@@ -10,4 +10,19 @@ extend uint fuchsia.BIND_PLATFORM_DEV_VID {
 
 extend uint fuchsia.BIND_PLATFORM_DEV_PID {
   RPI5 = 0x05,
+  // The RP1 I/O controller, which sits behind PCIe. Its peripherals are children of the rp1 driver.
+  RP1 = 0x06,
+};
+
+// The RP1 peripherals (with PID RP1). The instance ID tells apart the instances of one block.
+extend uint fuchsia.BIND_PLATFORM_DEV_DID {
+  RP1_CLOCKS = 0x01,
+  RP1_GPIO = 0x02,
+  RP1_UART = 0x03,
+  RP1_SPI = 0x04,
+  RP1_I2C = 0x05,
+  RP1_PWM = 0x06,
+  RP1_DMA = 0x07,
+  RP1_ETHERNET = 0x08,
+  RP1_USB = 0x09,
 };

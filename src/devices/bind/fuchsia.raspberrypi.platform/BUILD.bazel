@@ -11,5 +11,6 @@ bind_library(
     src = "fuchsia.raspberrypi.platform.bind",
     visibility = [
         "//src/devices/board/drivers/rpi5:__pkg__",
+        "//src/devices/bus/drivers/rp1:__pkg__",
     ],
 )

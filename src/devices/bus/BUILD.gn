@@ -21,6 +21,7 @@ group("drivers") {
     "drivers/platform/test/power-integration-test:test-power-child",
     "drivers/platform/test/power-integration-test:test-power-integration-board",
     "drivers/platform/test/power-integration-test:test-power-parent",
+    "drivers/rp1:package",
   ]
 }
 

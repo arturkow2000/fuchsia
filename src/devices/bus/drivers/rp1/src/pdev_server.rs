@@ -1,0 +1,272 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! `fuchsia.hardware.platform.device` for the RP1 peripherals.
+//!
+//! Each peripheral gets its register regions as slices of the BAR 1 VMO. Interrupts, BTIs, power
+//! configuration, board info and metadata aren't available yet:
+//!
+//! * Interrupts need MSI-X, which the PCIe driver doesn't support yet. The interrupts are still
+//!   counted, so that drivers see how many there will be.
+//! * RP1 sees system memory at PCI address 0x10_0000_0000 (the inbound window of the PCIe
+//!   controller), and BTIs don't know about that offset, so DMA addresses from them would be wrong.
+
+use crate::peripherals::Peripheral;
+use bind_fuchsia_raspberrypi_platform::{
+    BIND_PLATFORM_DEV_PID_RP1, BIND_PLATFORM_DEV_VID_RASPBERRYPI,
+};
+use fidl_next::{Request, Responder, ServerEnd};
+use fidl_next_fuchsia_hardware_platform_device::{self as fpdev, DeviceServerHandler};
+use fuchsia_async as fasync;
+use log::warn;
+use std::sync::Arc;
+use zx::Status;
+
+/// A register region of a peripheral, as a slice of BAR 1.
+pub struct MmioSlice {
+    pub vmo: zx::Vmo,
+    pub size: u64,
+}
+
+/// The resources of a peripheral.
+pub struct Resources {
+    pub peripheral: &'static Peripheral,
+    /// The register regions, in the order of `peripheral.regions`.
+    pub mmios: Vec<MmioSlice>,
+}
+
+impl Resources {
+    fn mmio_index(&self, name: &str) -> Result<usize, Status> {
+        if name.is_empty() {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.peripheral.regions.iter().position(|r| r.name == name).ok_or(Status::OUT_OF_RANGE)
+    }
+
+    fn irq_index(&self, name: &str) -> Result<usize, Status> {
+        if name.is_empty() {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.peripheral.irqs.iter().position(|i| i.name == name).ok_or(Status::OUT_OF_RANGE)
+    }
+
+    fn mmio(&self, index: usize) -> Result<fpdev::Mmio, Status> {
+        let slice = self.mmios.get(index).ok_or(Status::OUT_OF_RANGE)?;
+        let vmo = slice.vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
+        Ok(fpdev::Mmio { offset: Some(0), size: Some(slice.size), vmo: Some(vmo) })
+    }
+
+    fn interrupt(&self, index: usize) -> Result<zx::Interrupt, Status> {
+        let irq = self.peripheral.irqs.get(index).ok_or(Status::OUT_OF_RANGE)?;
+        warn!(
+            "{}: interrupt {} (RP1 source {}) isn't supported yet",
+            self.peripheral.name, irq.name, irq.source
+        );
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    fn node_device_info(&self) -> fpdev::NodeDeviceInfo {
+        let count = |n: usize| u32::try_from(n).ok();
+        fpdev::NodeDeviceInfo {
+            vid: Some(BIND_PLATFORM_DEV_VID_RASPBERRYPI),
+            pid: Some(BIND_PLATFORM_DEV_PID_RP1),
+            did: Some(self.peripheral.did),
+            mmio_count: count(self.peripheral.regions.len()),
+            irq_count: count(self.peripheral.irqs.len()),
+            bti_count: Some(0),
+            smc_count: Some(0),
+            metadata_count: Some(0),
+            name: Some(self.peripheral.name.to_string()),
+        }
+    }
+}
+
+/// Serves `fuchsia.hardware.platform.device.Service` for a peripheral.
+pub struct PdevService {
+    pub resources: Arc<Resources>,
+    pub scope: fasync::ScopeHandle,
+}
+
+impl fpdev::ServiceHandler for PdevService {
+    fn device(&self, server_end: ServerEnd<fpdev::Device>) {
+        let server = PdevServer { resources: self.resources.clone() };
+        server_end.spawn_on(server, &self.scope);
+    }
+}
+
+struct PdevServer {
+    resources: Arc<Resources>,
+}
+
+fn index(id: u32) -> Result<usize, Status> {
+    usize::try_from(id).map_err(|_| Status::OUT_OF_RANGE)
+}
+
+impl DeviceServerHandler for PdevServer {
+    async fn get_mmio_by_id(
+        &mut self,
+        request: Request<fpdev::device::GetMmioById>,
+        responder: Responder<fpdev::device::GetMmioById>,
+    ) {
+        let result = index(request.payload().index).and_then(|i| self.resources.mmio(i));
+        let _ = responder.respond_with(result).await;
+    }
+
+    async fn get_mmio_by_name(
+        &mut self,
+        request: Request<fpdev::device::GetMmioByName>,
+        responder: Responder<fpdev::device::GetMmioByName>,
+    ) {
+        let result = self
+            .resources
+            .mmio_index(request.payload().name.as_str())
+            .and_then(|i| self.resources.mmio(i));
+        let _ = responder.respond_with(result).await;
+    }
+
+    async fn get_interrupt_by_id(
+        &mut self,
+        request: Request<fpdev::device::GetInterruptById>,
+        responder: Responder<fpdev::device::GetInterruptById>,
+    ) {
+        let result = index(request.payload().index).and_then(|i| self.resources.interrupt(i));
+        // An interrupt handle can't be encoded from a `Result` with `respond_with`.
+        let _ = match result {
+            Ok(interrupt) => responder.respond(interrupt).await,
+            Err(status) => responder.respond_err(status).await,
+        };
+    }
+
+    async fn get_interrupt_by_name(
+        &mut self,
+        request: Request<fpdev::device::GetInterruptByName>,
+        responder: Responder<fpdev::device::GetInterruptByName>,
+    ) {
+        let result = self
+            .resources
+            .irq_index(request.payload().name.as_str())
+            .and_then(|i| self.resources.interrupt(i));
+        // An interrupt handle can't be encoded from a `Result` with `respond_with`.
+        let _ = match result {
+            Ok(interrupt) => responder.respond(interrupt).await,
+            Err(status) => responder.respond_err(status).await,
+        };
+    }
+
+    async fn get_bti_by_id(
+        &mut self,
+        _request: Request<fpdev::device::GetBtiById>,
+        responder: Responder<fpdev::device::GetBtiById>,
+    ) {
+        let _ = responder.respond_err(Status::NOT_SUPPORTED).await;
+    }
+
+    async fn get_bti_by_name(
+        &mut self,
+        _request: Request<fpdev::device::GetBtiByName>,
+        responder: Responder<fpdev::device::GetBtiByName>,
+    ) {
+        let _ = responder.respond_err(Status::NOT_SUPPORTED).await;
+    }
+
+    async fn get_smc_by_id(
+        &mut self,
+        _request: Request<fpdev::device::GetSmcById>,
+        responder: Responder<fpdev::device::GetSmcById>,
+    ) {
+        let _ = responder.respond_err(Status::OUT_OF_RANGE).await;
+    }
+
+    async fn get_smc_by_name(
+        &mut self,
+        _request: Request<fpdev::device::GetSmcByName>,
+        responder: Responder<fpdev::device::GetSmcByName>,
+    ) {
+        let _ = responder.respond_err(Status::OUT_OF_RANGE).await;
+    }
+
+    async fn get_power_configuration(
+        &mut self,
+        responder: Responder<fpdev::device::GetPowerConfiguration>,
+    ) {
+        let _ = responder.respond_err(Status::NOT_SUPPORTED).await;
+    }
+
+    async fn get_node_device_info(
+        &mut self,
+        responder: Responder<fpdev::device::GetNodeDeviceInfo>,
+    ) {
+        let _ = responder.respond(self.resources.node_device_info()).await;
+    }
+
+    async fn get_board_info(&mut self, responder: Responder<fpdev::device::GetBoardInfo>) {
+        let _ = responder.respond_err(Status::NOT_SUPPORTED).await;
+    }
+
+    async fn get_metadata(
+        &mut self,
+        _request: Request<fpdev::device::GetMetadata>,
+        responder: Responder<fpdev::device::GetMetadata>,
+    ) {
+        let _ = responder.respond_err(Status::NOT_FOUND).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peripherals::PERIPHERALS;
+
+    fn resources(name: &str) -> Resources {
+        let peripheral = PERIPHERALS.iter().find(|p| p.name == name).unwrap();
+        let mmios = peripheral
+            .regions
+            .iter()
+            .map(|r| MmioSlice { vmo: zx::Vmo::create(r.size).unwrap(), size: r.size })
+            .collect();
+        Resources { peripheral, mmios }
+    }
+
+    #[fuchsia::test]
+    fn mmio_by_name() {
+        let gpio = resources("gpio");
+        assert_eq!(gpio.mmio_index("gpio"), Ok(0));
+        assert_eq!(gpio.mmio_index("pads"), Ok(2));
+        assert_eq!(gpio.mmio_index("missing"), Err(Status::OUT_OF_RANGE));
+        assert_eq!(gpio.mmio_index(""), Err(Status::INVALID_ARGS));
+    }
+
+    #[fuchsia::test]
+    fn mmio() {
+        let gpio = resources("gpio");
+        let mmio = gpio.mmio(1).unwrap();
+        assert_eq!(mmio.offset, Some(0));
+        assert_eq!(mmio.size, Some(0xc000));
+        assert!(mmio.vmo.is_some());
+        assert_eq!(gpio.mmio(3).err(), Some(Status::OUT_OF_RANGE));
+    }
+
+    #[fuchsia::test]
+    fn interrupts_are_counted_but_not_supported() {
+        let gpio = resources("gpio");
+        assert_eq!(gpio.irq_index("bank2"), Ok(2));
+        assert_eq!(gpio.interrupt(2).err(), Some(Status::NOT_SUPPORTED));
+        assert_eq!(gpio.interrupt(3).err(), Some(Status::OUT_OF_RANGE));
+        assert_eq!(gpio.node_device_info().irq_count, Some(3));
+    }
+
+    #[fuchsia::test]
+    fn node_device_info() {
+        let uart = resources("uart3");
+        let info = uart.node_device_info();
+        assert_eq!(info.vid, Some(BIND_PLATFORM_DEV_VID_RASPBERRYPI));
+        assert_eq!(info.pid, Some(BIND_PLATFORM_DEV_PID_RP1));
+        assert_eq!(
+            info.did,
+            Some(bind_fuchsia_raspberrypi_platform::BIND_PLATFORM_DEV_DID_RP1_UART)
+        );
+        assert_eq!(info.mmio_count, Some(1));
+        assert_eq!(info.name.as_deref(), Some("uart3"));
+    }
+}

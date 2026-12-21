@@ -1,0 +1,14 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+composite rp1;
+
+using fuchsia;
+
+// The Raspberry Pi RP1 I/O controller (C0 silicon). Raspberry Pi Ltd has PCI vendor ID 0x1de4.
+primary parent "pci" {
+  fuchsia.Service == "fuchsia.hardware.pci.Service";
+  fuchsia.BIND_PCI_VID == 0x1de4;
+  fuchsia.BIND_PCI_DID == 0x0001;
+}

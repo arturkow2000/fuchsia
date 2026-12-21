@@ -4,5 +4,8 @@
 
 group("tests") {
   testonly = true
-  deps = [ "platform:tests" ]
+  deps = [
+    "platform:tests",
+    "rp1:tests",
+  ]
 }

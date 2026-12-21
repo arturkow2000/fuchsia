@@ -17,6 +17,7 @@ fuchsia_board_input_bundle(
     name = "drivers",
     bootfs_driver_packages = [
         "//src/devices/board/drivers/rpi5",
+        "//src/devices/bus/drivers/rp1",
         "//src/devices/gpio/drivers/brcmstb-gpio",
         "//src/devices/pci/drivers/brcmstb-pcie",
         "//src/devices/reset/drivers/brcmstb-rescal",
