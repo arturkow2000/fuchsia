@@ -254,6 +254,14 @@ TEST_P(Rpi5VisitorsTest, Pcie2) {
     EXPECT_EQ(irq.name(), name);
   }
 
+  // Its `msi-parent`, mip0: only its registers. The driver creates the interrupts of its MSIs
+  // itself, from the metadata.
+  constexpr uint32_t kMipMsiCount = 64;
+  const fpbus::Node* mip = PbusNode("msi-controller-1000130000");
+  ASSERT_NE(mip, nullptr);
+  EXPECT_EQ(MmioBases(*mip), (std::vector<uint64_t>{0x10'0013'0000}));
+  EXPECT_TRUE(mip->irq().value_or(std::vector<fpbus::Irq>{}).empty());
+
   std::optional dictionary = GetMetadata<fmetadata::Dictionary>(*pcie, kDictionaryMetadataId);
   ASSERT_TRUE(dictionary.has_value());
   const fmetadata::DictionaryValue* ranges = Lookup(*dictionary, "ranges");
@@ -287,18 +295,40 @@ TEST_P(Rpi5VisitorsTest, Pcie2) {
   const fmetadata::DictionaryValue* max_link_speed = Lookup(*dictionary, "max-link-speed");
   ASSERT_NE(max_link_speed, nullptr);
   EXPECT_EQ(max_link_speed->int64().value(), 2);
+  // The second `reg` entry of mip0, its `brcm,msi-offset`, its number of MSIs, and the interrupt
+  // of its first MSI, GIC SPI 128 (its `msi-ranges`).
+  for (auto [key, value] :
+       {std::pair("msi-address", int64_t{0xff'ffff'f000}), std::pair("msi-offset", int64_t{0}),
+        std::pair("msi-count", int64_t{kMipMsiCount}),
+        std::pair("msi-interrupt", int64_t{32 + 128})}) {
+    const fmetadata::DictionaryValue* entry = Lookup(*dictionary, key);
+    ASSERT_NE(entry, nullptr) << key;
+    EXPECT_EQ(entry->int64().value(), value) << key;
+  }
 
-  // The platform device, then the resets in the order of `reset-names`.
+  // The platform device, the resets in the order of `reset-names`, then the platform device of
+  // mip0.
   const fuchsia_driver_framework::CompositeNodeSpec* spec = CompositeSpec("pcie-1000120000");
   ASSERT_NE(spec, nullptr);
   ASSERT_TRUE(spec->parents2().has_value());
-  ASSERT_EQ(spec->parents2()->size(), 3u);
-  for (auto [index, name] : {std::pair(1u, "rescal"), std::pair(2u, "bridge")}) {
+  ASSERT_EQ(spec->parents2()->size(), 4u);
+  for (auto [index, name] :
+       {std::pair(1u, "rescal"), std::pair(2u, "bridge"), std::pair(3u, "mip")}) {
     EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
         {fdf::MakeProperty2(bind_fuchsia::NAME, name)}, (*spec->parents2())[index].properties(),
         /*allow_additional_properties=*/true))
         << name;
   }
+  const std::vector<fuchsia_driver_framework::BindRule2>& mip_rules =
+      (*spec->parents2())[3].bind_rules();
+  auto instance =
+      std::ranges::find_if(mip_rules, [](const fuchsia_driver_framework::BindRule2& rule) {
+        return rule.key() == bind_fuchsia::PLATFORM_DEV_INSTANCE_ID;
+      });
+  ASSERT_NE(instance, mip_rules.end());
+  ASSERT_EQ(instance->values().size(), 1u);
+  ASSERT_TRUE(mip->instance_id().has_value());
+  EXPECT_EQ(instance->values()[0].int_value().value(), *mip->instance_id());
 }
 
 TEST_P(Rpi5VisitorsTest, SkippedNodes) {
@@ -321,6 +351,14 @@ TEST_P(Rpi5VisitorsTest, SkippedNodes) {
 // MSI controllers have a reg entry that isn't a CPU address.
 TEST_P(Rpi5VisitorsTest, ValidResources) {
   for (const fpbus::Node& node : publisher().GetPbusNodes()) {
+    // The bounds of `fuchsia.hardware.platform.bus/Node`: the platform bus can't receive a node
+    // with more.
+    EXPECT_LE(node.mmio().value_or(std::vector<fpbus::Mmio>{}).size(), fpbus::kMaxMmio)
+        << *node.name();
+    EXPECT_LE(node.irq().value_or(std::vector<fpbus::Irq>{}).size(), fpbus::kMaxIrq)
+        << *node.name();
+    EXPECT_LE(node.bti().value_or(std::vector<fpbus::Bti>{}).size(), fpbus::kMaxBti)
+        << *node.name();
     for (const fpbus::Mmio& mmio : node.mmio().value_or(std::vector<fpbus::Mmio>{})) {
       EXPECT_TRUE(mmio.base().has_value() && mmio.length().has_value()) << *node.name();
     }

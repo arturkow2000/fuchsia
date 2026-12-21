@@ -41,6 +41,8 @@ constexpr uint32_t kEdgeFalling = 2;
 constexpr uint32_t kLevelHigh = 4;
 constexpr uint32_t kLevelLow = 8;
 
+}  // namespace
+
 bool IsGic(fdf_devicetree::Node& node) {
   for (std::string_view compatible : kGicCompatibles) {
     if (IsCompatible(node, compatible)) {
@@ -49,6 +51,8 @@ bool IsGic(fdf_devicetree::Node& node) {
   }
   return false;
 }
+
+namespace {
 
 // An interrupt specifier, and the interrupt controller that it is for.
 struct Specifier {
@@ -104,8 +108,9 @@ std::optional<std::vector<Specifier>> InterruptsExtended(fdf_devicetree::Node& n
   return specifiers;
 }
 
-// Returns the interrupt of a GIC specifier: its type, number and flags.
-std::optional<fpbus::Irq> Decode(const std::vector<uint32_t>& cells) {
+}  // namespace
+
+std::optional<fpbus::Irq> DecodeGicInterrupt(const std::vector<uint32_t>& cells) {
   if (cells.size() < 3) {
     return std::nullopt;
   }
@@ -150,8 +155,6 @@ std::optional<fpbus::Irq> Decode(const std::vector<uint32_t>& cells) {
   return irq;
 }
 
-}  // namespace
-
 zx::result<> GicInterruptVisitor::Visit(fdf_devicetree::Node& node,
                                         const devicetree::PropertyDecoder& decoder) {
   const auto& properties = node.properties();
@@ -179,7 +182,7 @@ zx::result<> GicInterruptVisitor::Visit(fdf_devicetree::Node& node,
     if (!IsGic(*specifier.controller)) {
       continue;
     }
-    std::optional irq = Decode(specifier.cells);
+    std::optional irq = DecodeGicInterrupt(specifier.cells);
     if (!irq) {
       fdf::warn("Node '{}' has an unsupported GIC interrupt (index {})", node.name(), i);
       continue;

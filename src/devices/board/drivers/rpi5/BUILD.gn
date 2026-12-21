@@ -64,7 +64,11 @@ if (is_host) {
       "//sdk/lib/driver/devicetree/visitors/default/smc",
       "//sdk/lib/driver/devicetree/visitors/drivers/reset:reset-visitor.static",
     ]
-    deps = [ "//sdk/lib/driver/logging/cpp" ]
+    deps = [
+      "//sdk/lib/driver/logging/cpp",
+      "//src/devices/bind/fuchsia:fuchsia_cpp",
+      "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
+    ]
   }
 
   host_test_data("linux-dtbs") {

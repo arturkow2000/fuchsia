@@ -48,6 +48,8 @@ fuchsia_cc_driver(
     linkshared = True,
     output_name = "rpi5",
     deps = [
+        "@fuchsia_sdk//bind/fuchsia:fuchsia_cc",
+        "@fuchsia_sdk//bind/fuchsia.platform:fuchsia.platform_cc",
         "@fuchsia_sdk//fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
         "@fuchsia_sdk//fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
         "@fuchsia_sdk//fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",

@@ -44,6 +44,7 @@ TEST_F(Rpi5DevicetreeTest, DevicetreeEnumeration) {
   std::vector<std::string> device_node_paths = {
       "sys/platform/gpio-7d508500",
       "sys/platform/gpio-7d517c00",
+      "sys/platform/msi-controller-1000130000",
       "sys/platform/pcie-1000120000",
       "sys/platform/reset-controller-119500",
       "sys/platform/reset-controller-1504318",

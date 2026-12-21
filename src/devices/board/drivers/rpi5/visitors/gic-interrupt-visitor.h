@@ -5,9 +5,22 @@
 #ifndef SRC_DEVICES_BOARD_DRIVERS_RPI5_VISITORS_GIC_INTERRUPT_VISITOR_H_
 #define SRC_DEVICES_BOARD_DRIVERS_RPI5_VISITORS_GIC_INTERRUPT_VISITOR_H_
 
+#include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/driver/devicetree/manager/visitor.h>
 
+#include <cstdint>
+#include <optional>
+#include <vector>
+
 namespace rpi5_dt {
+
+// Returns whether `node` is a GIC.
+bool IsGic(fdf_devicetree::Node& node);
+
+// Returns the interrupt of the GIC interrupt specifier `cells` (its type, number and flags), or
+// nullopt if it isn't an SPI or PPI with a trigger the GIC detects.
+std::optional<fuchsia_hardware_platform_bus::Irq> DecodeGicInterrupt(
+    const std::vector<uint32_t>& cells);
 
 // Adds the interrupts of a node that go to the GIC as its platform device's interrupts, from
 // `interrupts` (with the `interrupt-parent` that Linux finds) or `interrupts-extended`, named after
