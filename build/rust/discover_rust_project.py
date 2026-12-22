@@ -60,6 +60,20 @@ def normalize_crate_target(crate: dict[str, T.Any]) -> None:
             crate["target"] = "riscv64gc-unknown-fuchsia"
 
 
+def buildfile_for_crate(workspace_dir: Path, crate: dict[str, T.Any]) -> Path:
+    """Returns the GN buildfile that defines `crate`.
+
+    rust-analyzer keys discovered projects by buildfile and replaces a project
+    when a new one reports the same buildfile, so each discovered project needs
+    its own buildfile for several to stay loaded at once.
+    """
+    label = crate.get("label", "")
+    if label.startswith("//"):
+        package = label[2:].split("(", 1)[0].split(":", 1)[0]
+        return workspace_dir / package / "BUILD.gn"
+    return Path(crate["root_module"]).parent / "BUILD.gn"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace-dir", type=Path, required=True)
@@ -67,7 +81,6 @@ def main() -> int:
     args = parser.parse_args()
 
     discoverArgs = json.loads(args.discover_args)
-    source = Path(discoverArgs["path"])
     if _DEBUG:
         with open(_DEBUG_FILE, "a") as f:
             timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -98,10 +111,23 @@ def main() -> int:
                 )
 
     if os.environ.get("FX_RA_EXPERIMENTS_ENABLED"):
-        crates_for_file = bazel_rust_analyzer_utils.find_crates_for_file(
-            source, gn_rust_project["crates"]
-        )
+        if "path" in discoverArgs:
+            source = Path(discoverArgs["path"])
+            crates_for_file = bazel_rust_analyzer_utils.find_crates_for_file(
+                source, gn_rust_project["crates"]
+            )
+        else:
+            # Rediscovery after a watched buildfile changed.
+            source = Path(discoverArgs["buildfile"])
+            crates_for_file = [
+                c
+                for c in gn_rust_project["crates"]
+                if buildfile_for_crate(args.workspace_dir, c) == source
+            ]
         if len(crates_for_file) != 0:
+            buildfile = buildfile_for_crate(
+                args.workspace_dir, crates_for_file[0]
+            )
             discovered_project = {
                 k: v for k, v in gn_rust_project.items() if k != "crates"
             }
@@ -130,7 +156,7 @@ def main() -> int:
 
     discover_config_result = {
         "kind": "finished",
-        "buildfile": str(args.workspace_dir / "BUILD.gn"),
+        "buildfile": str(buildfile),
         "project": discovered_project,
     }
 
