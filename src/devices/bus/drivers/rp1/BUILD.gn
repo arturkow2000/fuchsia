@@ -11,7 +11,10 @@ driver_bind_rules("rp1-bind") {
   rules = "meta/rp1.bind"
   bind_output = "rp1.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [ "//src/devices/bind/fuchsia" ]
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.platform",
+  ]
 }
 
 fuchsia_rust_driver("rp1-driver") {
@@ -32,6 +35,7 @@ fuchsia_rust_driver("rp1-driver") {
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
     "//sdk/lib/driver/component/rust",
     "//sdk/lib/driver/mmio/rust:mmio",
+    "//sdk/lib/driver/platform-device/rust:pdev",
     "//sdk/rust/zx",
     "//src/devices/bind/fuchsia:fuchsia_rust",
     "//src/devices/bind/fuchsia.platform:fuchsia.platform_rust",

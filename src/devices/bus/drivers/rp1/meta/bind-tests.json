@@ -30,5 +30,28 @@
                 }
             }
         ]
+    },
+    {
+        "parent": "pdev",
+        "tests": [
+            {
+                "name": "Match",
+                "expected": "match",
+                "device": {
+                    "fuchsia.Service": "\"fuchsia.hardware.platform.device.Service\"",
+                    "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
+                    "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE"
+                }
+            },
+            {
+                "name": "WrongDevice",
+                "expected": "abort",
+                "device": {
+                    "fuchsia.Service": "\"fuchsia.hardware.platform.device.Service\"",
+                    "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
+                    "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.platform.BIND_PLATFORM_DEV_DID.GPIO_TEST"
+                }
+            }
+        ]
     }
 ]

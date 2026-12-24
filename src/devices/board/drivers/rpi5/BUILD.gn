@@ -44,11 +44,14 @@ if (is_host) {
       "visitors/linux-devicetree.h",
       "visitors/linux-mmio-visitor.cc",
       "visitors/linux-mmio-visitor.h",
+      "visitors/rp1-visitor.cc",
+      "visitors/rp1-visitor.h",
       "visitors/rpi5-visitors.cc",
       "visitors/rpi5-visitors.h",
     ]
     public_deps = [
       "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+      "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
       "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
       "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
       "//sdk/lib/devicetree",
@@ -130,6 +133,8 @@ bazel_driver_package("bazel_package") {
     "visitors/linux-devicetree.h",
     "visitors/linux-mmio-visitor.cc",
     "visitors/linux-mmio-visitor.h",
+    "visitors/rp1-visitor.cc",
+    "visitors/rp1-visitor.h",
     "visitors/rpi5-visitors.cc",
     "visitors/rpi5-visitors.h",
   ]

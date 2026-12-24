@@ -4,8 +4,11 @@
 
 //! `fuchsia.hardware.platform.device` for the RP1 peripherals.
 //!
-//! Each peripheral gets its register regions as slices of the BAR 1 VMO. Interrupts, BTIs, power
-//! configuration, board info and metadata aren't available yet:
+//! Each peripheral gets its register regions as slices of the BAR 1 VMO, and the metadata that the
+//! board driver gives it: the metadata `<id>` of the peripheral is the metadata `<offset>/<id>` of
+//! the board's platform device, where `<offset>` is the offset in hex of the peripheral's first
+//! register region (see the board driver's `Rp1Visitor`). Interrupts, BTIs, power configuration
+//! and board info aren't available yet:
 //!
 //! * Interrupts need MSI-X, which the PCIe driver doesn't support yet. The interrupts are still
 //!   counted, so that drivers see how many there will be.
@@ -76,7 +79,8 @@ impl Resources {
             irq_count: count(self.peripheral.irqs.len()),
             bti_count: Some(0),
             smc_count: Some(0),
-            metadata_count: Some(0),
+            // The metadata is forwarded from the board's platform device when it's asked for.
+            metadata_count: None,
             name: Some(self.peripheral.name.to_string()),
         }
     }
@@ -85,18 +89,26 @@ impl Resources {
 /// Serves `fuchsia.hardware.platform.device.Service` for a peripheral.
 pub struct PdevService {
     pub resources: Arc<Resources>,
+    /// The board's platform device of RP1, with the metadata of the peripherals.
+    pub board: fidl_next::Client<fpdev::Device>,
     pub scope: fasync::ScopeHandle,
 }
 
 impl fpdev::ServiceHandler for PdevService {
     fn device(&self, server_end: ServerEnd<fpdev::Device>) {
-        let server = PdevServer { resources: self.resources.clone() };
+        let server = PdevServer { resources: self.resources.clone(), board: self.board.clone() };
         server_end.spawn_on(server, &self.scope);
     }
 }
 
 struct PdevServer {
     resources: Arc<Resources>,
+    board: fidl_next::Client<fpdev::Device>,
+}
+
+/// Returns the ID in the board's platform device of the metadata `id` of `peripheral`.
+fn board_metadata_id(peripheral: &Peripheral, id: &str) -> Option<String> {
+    peripheral.regions.first().map(|region| format!("{:x}/{id}", region.offset))
 }
 
 fn index(id: u32) -> Result<usize, Status> {
@@ -206,10 +218,29 @@ impl DeviceServerHandler for PdevServer {
 
     async fn get_metadata(
         &mut self,
-        _request: Request<fpdev::device::GetMetadata>,
+        request: Request<fpdev::device::GetMetadata>,
         responder: Responder<fpdev::device::GetMetadata>,
     ) {
-        let _ = responder.respond_err(Status::NOT_FOUND).await;
+        let payload = request.payload();
+        let id = payload.id.as_str();
+        let Some(board_id) = board_metadata_id(self.resources.peripheral, id) else {
+            let _ = responder.respond_err(Status::NOT_FOUND).await;
+            return;
+        };
+        let result = match self.board.get_metadata(board_id.as_str()).await {
+            Ok(result) => result.map(|response| response.metadata),
+            Err(e) => {
+                warn!(
+                    "{}: failed to get metadata {id} from the board: {e}",
+                    self.resources.peripheral.name
+                );
+                Err(Status::INTERNAL)
+            }
+        };
+        let _ = match result {
+            Ok(metadata) => responder.respond(metadata).await,
+            Err(status) => responder.respond_err(status).await,
+        };
     }
 }
 
@@ -254,6 +285,15 @@ mod tests {
         assert_eq!(gpio.interrupt(2).err(), Some(Status::NOT_SUPPORTED));
         assert_eq!(gpio.interrupt(3).err(), Some(Status::OUT_OF_RANGE));
         assert_eq!(gpio.node_device_info().irq_count, Some(3));
+    }
+
+    #[fuchsia::test]
+    fn board_metadata_id_is_prefixed_with_the_offset() {
+        let clocks = PERIPHERALS.iter().find(|p| p.name == "clocks").unwrap();
+        assert_eq!(
+            board_metadata_id(clocks, "fuchsia.hardware.clockimpl.InitMetadata").as_deref(),
+            Some("18000/fuchsia.hardware.clockimpl.InitMetadata")
+        );
     }
 
     #[fuchsia::test]

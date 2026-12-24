@@ -20,7 +20,14 @@ bool IsMetadataNode(fdf_devicetree::Node& node) { return node.name().starts_with
 
 zx::result<> Rpi5Visitors::Visit(fdf_devicetree::Node& node,
                                  const devicetree::PropertyDecoder& decoder) {
-  if (IsMetadataNode(node) || IsBehindPciHost(node) || !IsEnabled(node)) {
+  if (IsMetadataNode(node) || !IsEnabled(node)) {
+    return zx::ok();
+  }
+  if (IsBehindPciHost(node)) {
+    // Published only if `Rp1Visitor` gives it something (the `rp1` node).
+    if (zx::result<> result = rp1_visitor_.Visit(node, decoder); result.is_error()) {
+      fdf::warn("Failed to visit '{}', it may be published incompletely: {}", node.path(), result);
+    }
     return zx::ok();
   }
   // A node that isn't visited has no bind properties or resources, so it isn't published.
@@ -39,7 +46,14 @@ zx::result<> Rpi5Visitors::Visit(fdf_devicetree::Node& node,
 zx::result<> Rpi5Visitors::FinalizeNode(fdf_devicetree::Node& node) {
   // Disabled nodes are finalized too, as the visitors finalize the references to them (a reset
   // controller lists the lines that its enabled consumers use, ...).
-  if (IsMetadataNode(node) || IsBehindPciHost(node)) {
+  if (IsMetadataNode(node)) {
+    return zx::ok();
+  }
+  if (IsBehindPciHost(node)) {
+    if (zx::result<> result = rp1_visitor_.FinalizeNode(node); result.is_error()) {
+      fdf::warn("Failed to finalize '{}', it may be published incompletely: {}", node.path(),
+                result);
+    }
     return zx::ok();
   }
   if (zx::result<> result = visitors_.FinalizeNode(node); result.is_error()) {

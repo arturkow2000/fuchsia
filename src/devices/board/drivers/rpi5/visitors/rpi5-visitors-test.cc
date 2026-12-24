@@ -8,9 +8,11 @@
 #include "src/devices/board/drivers/rpi5/visitors/rpi5-visitors.h"
 
 #include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.clockimpl/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pinimpl/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.reset/cpp/fidl.h>
+#include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/devicetree/manager/manager-test-helper.h>
 #include <lib/driver/devicetree/manager/manager.h>
@@ -36,6 +38,7 @@ namespace rpi5_dt {
 namespace {
 
 namespace fpbus = fuchsia_hardware_platform_bus;
+namespace fclockimpl = fuchsia_hardware_clockimpl;
 namespace fmetadata = fuchsia_driver_metadata;
 namespace fpinimpl = fuchsia_hardware_pinimpl;
 namespace freset = fuchsia_hardware_reset;
@@ -331,12 +334,95 @@ TEST_P(Rpi5VisitorsTest, Pcie2) {
   EXPECT_EQ(instance->values()[0].int_value().value(), *mip->instance_id());
 }
 
+// RP1 is a platform device with no resources (its registers are RP1's PCI BAR), in a composite
+// with RP1's PCI function, for the rp1 driver.
+TEST_P(Rpi5VisitorsTest, Rp1) {
+  const fpbus::Node* rp1 = PbusNode("rp1");
+  ASSERT_NE(rp1, nullptr);
+  EXPECT_TRUE(MmioBases(*rp1).empty());
+  EXPECT_TRUE(rp1->irq().value_or(std::vector<fpbus::Irq>{}).empty());
+
+  const fuchsia_driver_framework::CompositeNodeSpec* spec = CompositeSpec("rp1");
+  ASSERT_NE(spec, nullptr);
+  ASSERT_TRUE(spec->parents2().has_value());
+  ASSERT_EQ(spec->parents2()->size(), 2u);
+  EXPECT_TRUE(fdf_devicetree::testing::CheckHasBindRules(
+      {
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
+          fdf::MakeAcceptBindRule(bind_fuchsia::PCI_VID, 0x1de4u),
+          fdf::MakeAcceptBindRule(bind_fuchsia::PCI_DID, 0x0001u),
+      },
+      (*spec->parents2())[1].bind_rules(), /*allow_additional_rules=*/false));
+  EXPECT_TRUE(fdf_devicetree::testing::CheckHasProperties(
+      {
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.pci.Service"),
+          fdf::MakeProperty2(bind_fuchsia::PCI_VID, 0x1de4u),
+          fdf::MakeProperty2(bind_fuchsia::PCI_DID, 0x0001u),
+      },
+      (*spec->parents2())[1].properties(), /*allow_additional_properties=*/false));
+}
+
+// The metadata of the RP1 clock controller (clocks@18000), for the rp1-clk driver.
+TEST_P(Rpi5VisitorsTest, Rp1Clocks) {
+  const fpbus::Node* rp1 = PbusNode("rp1");
+  ASSERT_NE(rp1, nullptr);
+
+  // The clocks that the enabled RP1 peripherals use: adc, ethernet and dma.
+  std::optional clock_ids = GetMetadata<fclockimpl::ClockIdsMetadata>(
+      *rp1, std::string("18000/") + fclockimpl::ClockIdsMetadata::kSerializableName);
+  ASSERT_TRUE(clock_ids.has_value());
+  ASSERT_TRUE(clock_ids->clock_nodes().has_value());
+  std::vector<std::tuple<uint32_t, uint32_t, std::string>> clock_nodes;
+  for (const fclockimpl::ClockNodeDescriptor& node : *clock_ids->clock_nodes()) {
+    clock_nodes.emplace_back(node.node_id().value_or(~0u), node.clock_id().value_or(~0u),
+                             node.name().value_or(""));
+  }
+  // RP1_CLK_ADC, RP1_CLK_SYS, RP1_CLK_ETH_TSU, RP1_CLK_ETH and RP1_CLK_DMA.
+  EXPECT_EQ(clock_nodes, (std::vector<std::tuple<uint32_t, uint32_t, std::string>>{
+                             {0, 30, "adcclk"},
+                             {1, 12, "pclk"},
+                             {2, 12, "hclk"},
+                             {3, 29, "tsu_clk"},
+                             {4, 16, "tx_clk"},
+                             {5, 14, "core-clk"},
+                             {6, 12, "cfgr-clk"},
+                         }));
+
+  // The `assigned-clock-rates` of the controller, in order, without disabling the clocks first.
+  std::optional init = GetMetadata<fclockimpl::InitMetadata>(
+      *rp1, std::string("18000/") + fclockimpl::InitMetadata::kSerializableName);
+  ASSERT_TRUE(init.has_value());
+  std::vector<std::pair<uint32_t, uint64_t>> rates;
+  for (const fclockimpl::InitStep& step : init->steps()) {
+    ASSERT_TRUE(step.id().has_value());
+    ASSERT_TRUE(step.call().has_value());
+    ASSERT_EQ(step.call()->Which(), fclockimpl::InitCall::Tag::kRateHz);
+    rates.emplace_back(*step.id(), step.call()->rate_hz().value());
+  }
+  EXPECT_EQ(rates, (std::vector<std::pair<uint32_t, uint64_t>>{
+                       {0, 1'000'000'000},  // RP1_PLL_SYS_CORE
+                       {1, 1'536'000'000},  // RP1_PLL_AUDIO_CORE
+                       {3, 200'000'000},    // RP1_PLL_SYS
+                       {9, 125'000'000},    // RP1_PLL_SYS_SEC
+                       {16, 125'000'000},   // RP1_CLK_ETH
+                       {4, 61'440'000},     // RP1_PLL_AUDIO
+                       {10, 153'600'000},   // RP1_PLL_AUDIO_SEC
+                       {12, 200'000'000},   // RP1_CLK_SYS
+                       {6, 100'000'000},    // RP1_PLL_SYS_PRI_PH
+                       {13, 50'000'000},    // RP1_CLK_SLOW_SYS
+                       {31, 1'000'000},     // RP1_CLK_SDIO_TIMER
+                       {32, 200'000'000},   // RP1_CLK_SDIO_ALT_SRC
+                       {29, 50'000'000},    // RP1_CLK_ETH_TSU
+                   }));
+}
+
 TEST_P(Rpi5VisitorsTest, SkippedNodes) {
   // Disabled in the base devicetree.
   EXPECT_FALSE(IsPublished("pcie-1000100000"));
   EXPECT_FALSE(IsPublished("pcie-1000110000"));
-  // Behind PCIe2: RP1 and its peripherals are reached through the PCI bus.
-  EXPECT_FALSE(IsPublished("rp1"));
+  // Behind PCIe2: RP1's peripherals are reached through the rp1 driver.
+  EXPECT_FALSE(IsPublished("clocks-18000"));
+  EXPECT_FALSE(IsPublished("serial-30000"));
   for (const fpbus::Node& node : publisher().GetPbusNodes()) {
     for (uint64_t base : MmioBases(node)) {
       // The peripherals of RP1 are behind the PCIe2 outbound windows.

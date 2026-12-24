@@ -11,7 +11,12 @@
 //! composite node spec `rp1-{name}` with a `pdev` parent, so that composite drivers with
 //! `primary parent "pdev"` can bind.
 //!
-//! For now the peripherals only get their registers: see `pdev_server` for what's missing.
+//! The driver binds to a composite that the board driver adds from the devicetree: RP1's PCI
+//! function (`pci`) and the platform device of the devicetree's `rp1` node (`pdev`). The latter
+//! has the metadata of the peripherals, which their platform devices forward (see `pdev_server`).
+//!
+//! For now the peripherals only get their registers and metadata: see `pdev_server` for what's
+//! missing.
 
 mod pdev_server;
 mod peripherals;
@@ -30,6 +35,7 @@ use fuchsia_component::server::ServiceFs;
 use futures::StreamExt;
 use log::{error, info};
 use mmio::vmo::VmoMapping;
+use pdev::PdevExt;
 use std::sync::Arc;
 use zx::Status;
 
@@ -61,6 +67,9 @@ impl Driver for Rp1 {
         let node = context.take_node()?;
         let bar = peripheral_bar(&context).await?;
         check_chip(&bar)?;
+        let board = context
+            .connect_to_pdev()
+            .inspect_err(|e| error!("Failed to connect to the board's platform device: {e}"))?;
 
         let composite_manager = context
             .incoming
@@ -78,7 +87,7 @@ impl Driver for Rp1 {
                 .add_default_named_next(
                     &mut outgoing,
                     peripheral.name.to_string(),
-                    PdevService { resources, scope: scope.to_handle() },
+                    PdevService { resources, board: board.clone(), scope: scope.to_handle() },
                 )
                 .build_zircon_offer_next();
             // The driver framework adds the `fuchsia.Service` property for the offered service.

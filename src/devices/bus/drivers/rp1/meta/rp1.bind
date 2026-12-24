@@ -5,10 +5,19 @@
 composite rp1;
 
 using fuchsia;
+using fuchsia.platform;
 
 // The Raspberry Pi RP1 I/O controller (C0 silicon). Raspberry Pi Ltd has PCI vendor ID 0x1de4.
 primary parent "pci" {
   fuchsia.Service == "fuchsia.hardware.pci.Service";
   fuchsia.BIND_PCI_VID == 0x1de4;
   fuchsia.BIND_PCI_DID == 0x0001;
+}
+
+// The board's platform device of the devicetree's `rp1` node, with the metadata of the
+// peripherals.
+parent "pdev" {
+  fuchsia.Service == "fuchsia.hardware.platform.device.Service";
+  fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC;
+  fuchsia.BIND_PLATFORM_DEV_DID == fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE;
 }

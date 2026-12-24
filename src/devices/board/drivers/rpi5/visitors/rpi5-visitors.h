@@ -21,6 +21,7 @@
 #include "src/devices/board/drivers/rpi5/visitors/brcmstb-pcie-visitor.h"
 #include "src/devices/board/drivers/rpi5/visitors/gic-interrupt-visitor.h"
 #include "src/devices/board/drivers/rpi5/visitors/linux-mmio-visitor.h"
+#include "src/devices/board/drivers/rpi5/visitors/rp1-visitor.h"
 
 namespace rpi5_dt {
 
@@ -33,7 +34,8 @@ namespace rpi5_dt {
 // - Disabled nodes, and their children, aren't published, and are what config.txt overlays turn
 //   on. Nodes that reference them still find them.
 // - The nodes below a PCI host bridge (RP1 and its peripherals) have PCI addresses, and are
-//   reached through the PCI bus driver rather than the platform bus.
+//   reached through the PCI bus driver rather than the platform bus. Only `Rp1Visitor` visits
+//   them: it publishes the `rp1` node, with the metadata of RP1's peripherals, for the rp1 driver.
 // - Of the nodes that have the same name (such as the `l2-cache` of each CPU), only the first one
 //   is published, as the names of a node's children must be unique.
 // - The BTI visitor is left out: the BCM2712 IOMMUs have `#iommu-cells = <0>`, and no driver of
@@ -52,6 +54,7 @@ class Rpi5Visitors : public fdf_devicetree::Visitor {
                                fdf_devicetree::FuchsiaConfigVisitor, GicInterruptVisitor,
                                reset_dt::ResetVisitor, BrcmstbGpioVisitor, BrcmstbPcieVisitor>
       visitors_;
+  Rp1Visitor rp1_visitor_;
   // The names of the nodes that are visited, which are published under them.
   std::set<std::string> names_;
 };
