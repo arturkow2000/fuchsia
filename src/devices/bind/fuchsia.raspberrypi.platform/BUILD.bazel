@@ -12,5 +12,6 @@ bind_library(
     visibility = [
         "//src/devices/board/drivers/rpi5:__pkg__",
         "//src/devices/bus/drivers/rp1:__pkg__",
+        "//src/devices/clock/drivers/rp1-clk:__pkg__",
     ],
 )

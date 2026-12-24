@@ -134,6 +134,7 @@
 //src/devices/bus/drivers/platform:platform-bus-driver
 //src/devices/bus/drivers/rp1:rp1-driver
 //src/devices/clock/drivers/clock:clock-driver
+//src/devices/clock/drivers/rp1-clk:rp1-clk-driver
 //src/devices/cpu/drivers/aml-cpu-legacy:aml-cpu-legacy-driver
 //src/devices/cpu/drivers/aml-cpu:aml-cpu-driver
 //src/devices/driver-lab/testing:driver

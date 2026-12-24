@@ -1,0 +1,11 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+composite rp1_clk;
+
+primary parent "pdev" {
+    fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.raspberrypi.platform.BIND_PLATFORM_DEV_VID.RASPBERRYPI;
+    fuchsia.BIND_PLATFORM_DEV_PID == fuchsia.raspberrypi.platform.BIND_PLATFORM_DEV_PID.RP1;
+    fuchsia.BIND_PLATFORM_DEV_DID == fuchsia.raspberrypi.platform.BIND_PLATFORM_DEV_DID.RP1_CLOCKS;
+}

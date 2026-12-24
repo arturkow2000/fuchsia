@@ -1,0 +1,9 @@
+{
+    "short_description": "Raspberry Pi RP1 clock controller",
+    "manufacturer": "Raspberry Pi",
+    "families": [],
+    "models": [],
+    "areas": [
+        "Clock"
+    ]
+}

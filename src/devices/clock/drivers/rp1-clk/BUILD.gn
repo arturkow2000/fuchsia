@@ -1,0 +1,83 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bind/bind.gni")
+import("//build/components.gni")
+import("//build/drivers.gni")
+import("//build/test.gni")
+
+driver_bind_rules("rp1-clk-bind") {
+  rules = "meta/rp1-clk.bind"
+  bind_output = "rp1-clk.bindbc"
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.raspberrypi.platform",
+  ]
+}
+
+fuchsia_rust_driver("rp1-clk-driver") {
+  output_name = "rp1-clk"
+  edition = "2024"
+  source_root = "src/lib.rs"
+  sources = [
+    "src/clocks.rs",
+    "src/lib.rs",
+    "src/rate.rs",
+    "src/registers.rs",
+    "src/tree.rs",
+  ]
+  with_unit_tests = true
+  deps = [
+    "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_rust_next",
+    "//sdk/lib/driver/component/rust",
+    "//sdk/lib/driver/metadata/rust",
+    "//sdk/lib/driver/mmio/rust:mmio",
+    "//sdk/lib/driver/platform-device/rust:pdev",
+    "//sdk/rust/zx",
+    "//src/lib/fidl/rust_next/fidl_next",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//third_party/rust_crates:bitfield",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+    "//third_party/rust_crates:paste",
+    "//third_party/rust_crates:thiserror",
+  ]
+  test_deps = [ "//src/lib/fuchsia" ]
+}
+
+fuchsia_driver_component("rp1-clk") {
+  info = "meta/rp1-clk-info.json"
+  component_name = "rp1-clk"
+  deps = [
+    ":rp1-clk-bind",
+    ":rp1-clk-driver",
+  ]
+  manifest = "meta/rp1-clk.cml"
+}
+
+fuchsia_driver_package("package") {
+  package_name = "rp1-clk"
+  export_to_bazel = true
+  driver_components = [ ":rp1-clk" ]
+}
+
+fuchsia_unittest_package("rp1-clk-test") {
+  deps = [ ":rp1-clk-driver_test" ]
+
+  # The PLL lock timeout test logs an error.
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    # ":rp1-clk-bind_test",
+    ":rp1-clk-test",
+  ]
+}

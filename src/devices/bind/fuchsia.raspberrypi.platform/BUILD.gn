@@ -33,5 +33,6 @@ bind_library("fuchsia.raspberrypi.platform") {
     ":*",
     "//src/devices/board/drivers/rpi5:*",
     "//src/devices/bus/drivers/rp1:*",
+    "//src/devices/clock/drivers/rp1-clk:*",
   ]
 }
