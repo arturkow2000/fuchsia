@@ -245,6 +245,28 @@ fuchsia_product_bundle(
     update_epoch = "1",
 )
 
+# rpi5
+fuchsia_product(
+    name = "image.rpi5",
+    board_config = "//boards:rpi5",
+    platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_eng",
+    product_config = ":product_config",
+)
+
+fuchsia_elf_sizes(
+    name = "elf_sizes.rpi5",
+    product = ":image.rpi5",
+)
+
+# No recovery: during bring-up the ZBI is netbooted (see //boards/rpi5/netboot).
+fuchsia_product_bundle(
+    name = "product_bundle.rpi5",
+    main = ":image.rpi5",
+    product_bundle_name = "core.rpi5",
+    repository_keys = "//src/sys/pkg/repositories/devhost/keys",
+    update_epoch = "1",
+)
+
 ## core_with_f2fs targets
 
 fuchsia_product_configuration(

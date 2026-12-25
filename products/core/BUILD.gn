@@ -134,6 +134,20 @@ if (current_cpu == "arm64") {
     bazel_inputs_from_gn = _bazel_inputs + [ "//boards/vim3:bazel_inputs" ]
   }
 
+  bazel_product_bundle("product_bundle.rpi5") {
+    testonly = true
+    product_bundle_name = "core.rpi5"
+
+    bazel_product_bundle_target = ":product_bundle.rpi5"
+    bazel_product_image_target = ":image.rpi5"
+    bazel_product_config_target = ":product_config"
+    bazel_product_config_name = "core"
+    bazel_elf_sizes_target = ":elf_sizes.rpi5"
+    bazel_inputs_from_gn = _bazel_inputs + [ "//boards/rpi5:rpi5.bazel_input" ]
+    image_has_recovery = false
+    image_use_vbmeta = false
+  }
+
   bazel_product_bundle("product_bundle_f2fs.arm64") {
     testonly = true
     product_bundle_name = "core_with_f2fs.arm64"
