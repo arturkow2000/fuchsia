@@ -112,7 +112,7 @@ closed protocol Root {
         allocation zx.Handle:optional;
         options uint32;
         msi_id uint16;
-        cfg_vmo zx.Handle:<VMO, zx.Rights.MAP, optional>;
+        cfg_vmo zx.Handle:<VMO, zx.Rights.MAP | zx.Rights.READ | zx.Rights.WRITE | zx.Rights.INSPECT, optional>;
         cfg_offset uint64;
     }) -> (resource struct {
         interrupt zx.Handle:INTERRUPT;
