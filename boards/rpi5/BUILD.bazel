@@ -23,6 +23,7 @@ fuchsia_board_input_bundle(
         "//src/devices/reset/drivers/brcmstb-rescal",
         "//src/devices/reset/drivers/brcmstb-reset",
         "//src/devices/clock/drivers/rp1-clk",
+        "//src/connectivity/ethernet/drivers/rp1-gem",
     ],
     version = build_info_version,
 )
