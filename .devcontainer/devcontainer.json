@@ -77,7 +77,9 @@
 		// ccache storage for GN/Ninja C++ compiles (host dir must exist and be
 		// writable by the container user).
 		"--mount=type=bind,source=/media/Toshiba/ccache-fuchsia,destination=/ccache",
-		"--mount=type=bind,source=/media/Samsung/fuchsia/fuchsia-rpi5,destination=/workspaces/fuchsia-rpi5"
+		"--mount=type=bind,source=/media/Samsung/fuchsia/fuchsia-rpi5,destination=/workspaces/fuchsia-rpi5",
+		"--mount=type=bind,source=${localEnv:HOME}/.config/rpi5,destination=/home/vscode/.rpi5",
+		"--network=host"
 	],
 	// Fresh named volumes are root-owned.
 	"postCreateCommand": {
@@ -94,7 +96,10 @@
 		// Share one persistent Ninja server (build graph kept loaded) between
 		// `fx build` and rust-analyzer's `fx clippy` checks, which enables it by
 		// default. Builds are serialized by main_build.py's build lock.
-		"NINJA_PERSISTENT_MODE": "1"
+		"NINJA_PERSISTENT_MODE": "1",
+		"RPI5_BOOT_KEY": "/home/vscode/.rpi5/rpi5-boot.pem",
+		"FUCHSIA_SSH_KEY": "/home/vscode/.rpi5/fuchsia_ed25519",
+		"FUCHSIA_AUTHORIZED_KEYS": "/home/vscode/.rpi5/fuchsia_authorized_keys"
 	},
 	"remoteEnv": {
 		"CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}",

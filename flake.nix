@@ -40,6 +40,14 @@
             # automatically when $CCACHE_DIR is an existing directory.
             ccache
 
+            # Raspberry Pi 5 HTTP netboot (boards/rpi5/netboot/deploy.sh):
+            # mcopy fills boot.img, openssl signs it.
+            mtools
+            openssl
+            # rpi-eeprom-config / rpi-eeprom-digest and the bootloader images,
+            # for building the EEPROM update that holds the boot key.
+            raspberrypi-eeprom
+
             # General dev tools.
             openssh
             ripgrep
