@@ -7,14 +7,15 @@
 //! Each peripheral gets its register regions as slices of the BAR 1 VMO, and the metadata that the
 //! board driver gives it: the metadata `<id>` of the peripheral is the metadata `<offset>/<id>` of
 //! the board's platform device, where `<offset>` is the offset in hex of the peripheral's first
-//! register region (see the board driver's `Rp1Visitor`). Interrupts, BTIs, power configuration
-//! and board info aren't available yet:
+//! register region (see the board driver's `Rp1Visitor`).
 //!
-//! * Interrupts need MSI-X, which the PCIe driver doesn't support yet. The interrupts are still
-//!   counted, so that drivers see how many there will be.
-//! * RP1 sees system memory at PCI address 0x10_0000_0000 (the inbound window of the PCIe
-//!   controller), and BTIs don't know about that offset, so DMA addresses from them would be wrong.
+//! The interrupts are RP1's MSI-X vectors, as edges (see `interrupts`). All the peripherals share
+//! RP1's BTI, the PCI function's: RP1's bus masters see system memory at other addresses than the
+//! CPU (0x10_0000_0000 for RAM), which a BTI doesn't account for, so their drivers translate the
+//! addresses they pin with the `dma-ranges` of their dictionary metadata. Power configuration and
+//! board info aren't available.
 
+use crate::interrupts::Interrupts;
 use crate::peripherals::Peripheral;
 use bind_fuchsia_raspberrypi_platform::{
     BIND_PLATFORM_DEV_PID_RP1, BIND_PLATFORM_DEV_VID_RASPBERRYPI,
@@ -23,8 +24,17 @@ use fidl_next::{Request, Responder, ServerEnd};
 use fidl_next_fuchsia_hardware_platform_device::{self as fpdev, DeviceServerHandler};
 use fuchsia_async as fasync;
 use log::warn;
+use mmio::region::MmioRegion;
+use mmio::vmo::VmoMemory;
 use std::sync::Arc;
 use zx::Status;
+
+/// What the peripherals share.
+pub struct Rp1Resources {
+    pub interrupts: Interrupts<MmioRegion<VmoMemory>, fidl_fuchsia_hardware_pci::DeviceProxy>,
+    /// The BTI of the PCI function.
+    pub bti: zx::Bti,
+}
 
 /// A register region of a peripheral, as a slice of BAR 1.
 pub struct MmioSlice {
@@ -60,13 +70,9 @@ impl Resources {
         Ok(fpdev::Mmio { offset: Some(0), size: Some(slice.size), vmo: Some(vmo) })
     }
 
-    fn interrupt(&self, index: usize) -> Result<zx::Interrupt, Status> {
-        let irq = self.peripheral.irqs.get(index).ok_or(Status::OUT_OF_RANGE)?;
-        warn!(
-            "{}: interrupt {} (RP1 source {}) isn't supported yet",
-            self.peripheral.name, irq.name, irq.source
-        );
-        Err(Status::NOT_SUPPORTED)
+    /// Returns the RP1 interrupt source of the interrupt `index`.
+    fn irq_source(&self, index: usize) -> Result<u32, Status> {
+        Ok(self.peripheral.irqs.get(index).ok_or(Status::OUT_OF_RANGE)?.source)
     }
 
     fn node_device_info(&self) -> fpdev::NodeDeviceInfo {
@@ -77,7 +83,7 @@ impl Resources {
             did: Some(self.peripheral.did),
             mmio_count: count(self.peripheral.regions.len()),
             irq_count: count(self.peripheral.irqs.len()),
-            bti_count: Some(0),
+            bti_count: Some(1),
             smc_count: Some(0),
             // The metadata is forwarded from the board's platform device when it's asked for.
             metadata_count: None,
@@ -91,12 +97,17 @@ pub struct PdevService {
     pub resources: Arc<Resources>,
     /// The board's platform device of RP1, with the metadata of the peripherals.
     pub board: fidl_next::Client<fpdev::Device>,
+    pub rp1: Arc<Rp1Resources>,
     pub scope: fasync::ScopeHandle,
 }
 
 impl fpdev::ServiceHandler for PdevService {
     fn device(&self, server_end: ServerEnd<fpdev::Device>) {
-        let server = PdevServer { resources: self.resources.clone(), board: self.board.clone() };
+        let server = PdevServer {
+            resources: self.resources.clone(),
+            board: self.board.clone(),
+            rp1: self.rp1.clone(),
+        };
         server_end.spawn_on(server, &self.scope);
     }
 }
@@ -104,10 +115,20 @@ impl fpdev::ServiceHandler for PdevService {
 struct PdevServer {
     resources: Arc<Resources>,
     board: fidl_next::Client<fpdev::Device>,
+    rp1: Arc<Rp1Resources>,
+}
+
+impl PdevServer {
+    async fn interrupt(&self, index: Result<usize, Status>) -> Result<zx::Interrupt, Status> {
+        let source = self.resources.irq_source(index?)?;
+        self.rp1.interrupts.get(source).await.inspect_err(|e| {
+            warn!("{}: failed to get RP1 interrupt {source}: {e}", self.resources.peripheral.name)
+        })
+    }
 }
 
 /// Returns the ID in the board's platform device of the metadata `id` of `peripheral`.
-fn board_metadata_id(peripheral: &Peripheral, id: &str) -> Option<String> {
+pub fn board_metadata_id(peripheral: &Peripheral, id: &str) -> Option<String> {
     peripheral.regions.first().map(|region| format!("{:x}/{id}", region.offset))
 }
 
@@ -142,7 +163,7 @@ impl DeviceServerHandler for PdevServer {
         request: Request<fpdev::device::GetInterruptById>,
         responder: Responder<fpdev::device::GetInterruptById>,
     ) {
-        let result = index(request.payload().index).and_then(|i| self.resources.interrupt(i));
+        let result = self.interrupt(index(request.payload().index)).await;
         // An interrupt handle can't be encoded from a `Result` with `respond_with`.
         let _ = match result {
             Ok(interrupt) => responder.respond(interrupt).await,
@@ -155,10 +176,8 @@ impl DeviceServerHandler for PdevServer {
         request: Request<fpdev::device::GetInterruptByName>,
         responder: Responder<fpdev::device::GetInterruptByName>,
     ) {
-        let result = self
-            .resources
-            .irq_index(request.payload().name.as_str())
-            .and_then(|i| self.resources.interrupt(i));
+        let result =
+            self.interrupt(self.resources.irq_index(request.payload().name.as_str())).await;
         // An interrupt handle can't be encoded from a `Result` with `respond_with`.
         let _ = match result {
             Ok(interrupt) => responder.respond(interrupt).await,
@@ -168,10 +187,18 @@ impl DeviceServerHandler for PdevServer {
 
     async fn get_bti_by_id(
         &mut self,
-        _request: Request<fpdev::device::GetBtiById>,
+        request: Request<fpdev::device::GetBtiById>,
         responder: Responder<fpdev::device::GetBtiById>,
     ) {
-        let _ = responder.respond_err(Status::NOT_SUPPORTED).await;
+        let result = match request.payload().index {
+            0 => self.rp1.bti.duplicate_handle(zx::Rights::SAME_RIGHTS),
+            _ => Err(Status::OUT_OF_RANGE),
+        };
+        // A BTI handle can't be encoded from a `Result` with `respond_with`.
+        let _ = match result {
+            Ok(bti) => responder.respond(bti).await,
+            Err(status) => responder.respond_err(status).await,
+        };
     }
 
     async fn get_bti_by_name(
@@ -279,12 +306,13 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn interrupts_are_counted_but_not_supported() {
+    fn irq_sources() {
         let gpio = resources("gpio");
         assert_eq!(gpio.irq_index("bank2"), Ok(2));
-        assert_eq!(gpio.interrupt(2).err(), Some(Status::NOT_SUPPORTED));
-        assert_eq!(gpio.interrupt(3).err(), Some(Status::OUT_OF_RANGE));
+        assert_eq!(gpio.irq_source(2), Ok(2));
+        assert_eq!(gpio.irq_source(3), Err(Status::OUT_OF_RANGE));
         assert_eq!(gpio.node_device_info().irq_count, Some(3));
+        assert_eq!(resources("ethernet").irq_source(0), Ok(6));
     }
 
     #[fuchsia::test]

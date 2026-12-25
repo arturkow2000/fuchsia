@@ -22,6 +22,7 @@ fuchsia_rust_driver("rp1-driver") {
   edition = "2024"
   source_root = "src/lib.rs"
   sources = [
+    "src/interrupts.rs",
     "src/lib.rs",
     "src/pdev_server.rs",
     "src/peripherals.rs",
@@ -31,6 +32,7 @@ fuchsia_rust_driver("rp1-driver") {
   deps = [
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+    "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_rust",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
     "//sdk/lib/driver/component/rust",
