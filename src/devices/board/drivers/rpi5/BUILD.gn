@@ -50,6 +50,7 @@ if (is_host) {
       "visitors/rpi5-visitors.h",
     ]
     public_deps = [
+      "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
       "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
       "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
       "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",

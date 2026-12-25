@@ -7,6 +7,7 @@
 
 #include "src/devices/board/drivers/rpi5/visitors/rpi5-visitors.h"
 
+#include <fidl/fuchsia.boot.metadata/cpp/fidl.h>
 #include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.clockimpl/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pinimpl/cpp/fidl.h>
@@ -414,6 +415,70 @@ TEST_P(Rpi5VisitorsTest, Rp1Clocks) {
                        {32, 200'000'000},   // RP1_CLK_SDIO_ALT_SRC
                        {29, 50'000'000},    // RP1_CLK_ETH_TSU
                    }));
+}
+
+// The clock references of the RP1 Ethernet controller (ethernet@100000), for the rp1 driver: its
+// entries of the clock controller's ClockIdsMetadata.
+TEST_P(Rpi5VisitorsTest, Rp1ClockReferences) {
+  const fpbus::Node* rp1 = PbusNode("rp1");
+  ASSERT_NE(rp1, nullptr);
+
+  std::optional parents = GetMetadata<fclockimpl::ClockIdsMetadata>(
+      *rp1, std::string("100000/") + Rp1Visitor::kClockReferencesMetadataId);
+  ASSERT_TRUE(parents.has_value());
+  ASSERT_TRUE(parents->clock_nodes().has_value());
+  std::vector<std::tuple<uint32_t, uint32_t, std::string>> clock_nodes;
+  for (const fclockimpl::ClockNodeDescriptor& node : *parents->clock_nodes()) {
+    clock_nodes.emplace_back(node.node_id().value_or(~0u), node.clock_id().value_or(~0u),
+                             node.name().value_or(""));
+  }
+  EXPECT_EQ(clock_nodes, (std::vector<std::tuple<uint32_t, uint32_t, std::string>>{
+                             {1, 12, "pclk"},
+                             {2, 12, "hclk"},
+                             {3, 29, "tsu_clk"},
+                             {4, 16, "tx_clk"},
+                         }));
+
+  // The clock controller references no clocks.
+  EXPECT_FALSE(GetMetadata<fclockimpl::ClockIdsMetadata>(
+                   *rp1, std::string("18000/") + Rp1Visitor::kClockReferencesMetadataId)
+                   .has_value());
+}
+
+// The RP1 Ethernet controller's MAC address: the devicetrees have the placeholder that the
+// firmware fills in (`local-mac-address = [00 00 00 00 00 00]`), which isn't valid, so there's no
+// metadata and rp1-gem falls back to the controller's address.
+TEST_P(Rpi5VisitorsTest, Rp1MacAddress) {
+  const fpbus::Node* rp1 = PbusNode("rp1");
+  ASSERT_NE(rp1, nullptr);
+  EXPECT_FALSE(GetMetadata<fuchsia_boot_metadata::MacAddressMetadata>(
+                   *rp1, std::string("100000/") +
+                             fuchsia_boot_metadata::MacAddressMetadata::kSerializableName)
+                   .has_value());
+}
+
+// How RP1's bus masters see the system bus: rp1's dma-ranges composed with the PCIe controller's.
+TEST_P(Rpi5VisitorsTest, Rp1DmaRanges) {
+  const fpbus::Node* rp1 = PbusNode("rp1");
+  ASSERT_NE(rp1, nullptr);
+  for (const char* peripheral : {"100000/", "18000/"}) {
+    std::optional dictionary =
+        GetMetadata<fmetadata::Dictionary>(*rp1, std::string(peripheral) + kDictionaryMetadataId);
+    ASSERT_TRUE(dictionary.has_value()) << peripheral;
+    const fmetadata::DictionaryValue* dma_ranges = Lookup(*dictionary, "dma-ranges");
+    ASSERT_NE(dma_ranges, nullptr);
+    ASSERT_TRUE(dma_ranges->int64_vec().has_value());
+    EXPECT_EQ(dma_ranges->int64_vec().value(), (std::vector<int64_t>{
+                                                   // RAM, through the 64-bit inbound window.
+                                                   0x10'0000'0000,
+                                                   0x0,
+                                                   0x10'0000'0000,
+                                                   // RP1's own peripherals, through BAR 1.
+                                                   0xc0'4000'0000,
+                                                   0x1f'0000'0000,
+                                                   0x40'0000,
+                                               }));
+  }
 }
 
 TEST_P(Rpi5VisitorsTest, SkippedNodes) {
