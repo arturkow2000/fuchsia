@@ -1,0 +1,32 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+composite rp1_gem;
+
+primary parent "pdev" {
+    fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.raspberrypi.platform.BIND_PLATFORM_DEV_VID.RASPBERRYPI;
+    fuchsia.BIND_PLATFORM_DEV_PID == fuchsia.raspberrypi.platform.BIND_PLATFORM_DEV_PID.RP1;
+    fuchsia.BIND_PLATFORM_DEV_DID == fuchsia.raspberrypi.platform.BIND_PLATFORM_DEV_DID.RP1_ETHERNET;
+}
+
+// The clocks, named after `clock-names` (see the rp1 driver).
+parent "pclk" {
+    fuchsia.Service == "fuchsia.hardware.clock.Service";
+    fuchsia.NAME == "pclk";
+}
+
+parent "hclk" {
+    fuchsia.Service == "fuchsia.hardware.clock.Service";
+    fuchsia.NAME == "hclk";
+}
+
+optional parent "tx_clk" {
+    fuchsia.Service == "fuchsia.hardware.clock.Service";
+    fuchsia.NAME == "tx_clk";
+}
+
+optional parent "tsu_clk" {
+    fuchsia.Service == "fuchsia.hardware.clock.Service";
+    fuchsia.NAME == "tsu_clk";
+}

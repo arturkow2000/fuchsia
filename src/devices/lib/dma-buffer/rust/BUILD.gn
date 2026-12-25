@@ -43,6 +43,7 @@ rustc_library("rust") {
   visibility = [
     ":*",
     "//src/connectivity/ethernet/drivers/gvnic:*",
+    "//src/connectivity/ethernet/drivers/rp1-gem:*",
     "//src/devices/block/drivers/cqhci:*",
     "//src/devices/block/drivers/nvme:*",
     "//src/graphics/display/drivers/virtio-gpu-display:*",

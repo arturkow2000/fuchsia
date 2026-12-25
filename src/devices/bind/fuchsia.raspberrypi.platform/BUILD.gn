@@ -31,6 +31,7 @@ bind_library("fuchsia.raspberrypi.platform") {
   source = "fuchsia.raspberrypi.platform.bind"
   visibility = [
     ":*",
+    "//src/connectivity/ethernet/drivers/rp1-gem:*",
     "//src/devices/board/drivers/rpi5:*",
     "//src/devices/bus/drivers/rp1:*",
     "//src/devices/clock/drivers/rp1-clk:*",

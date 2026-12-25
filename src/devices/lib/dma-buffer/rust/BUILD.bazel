@@ -25,6 +25,7 @@ rustc_library(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     visibility = [
         "//src/connectivity/ethernet/drivers/gvnic:__pkg__",
+        "//src/connectivity/ethernet/drivers/rp1-gem:__pkg__",
         "//src/devices/block/drivers/cqhci:__pkg__",
         "//src/devices/block/drivers/nvme:__pkg__",
         "//src/graphics/display/drivers/virtio-gpu-display:__pkg__",

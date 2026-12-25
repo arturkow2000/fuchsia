@@ -1,0 +1,11 @@
+{
+    "short_description": "Raspberry Pi RP1 Ethernet controller (Cadence GEM)",
+    "manufacturer": "Raspberry Pi",
+    "families": [],
+    "models": [],
+    "areas": [
+        "Connectivity",
+        "Ethernet",
+        "Networking"
+    ]
+}
