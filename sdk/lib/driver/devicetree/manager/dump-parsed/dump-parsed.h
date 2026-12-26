@@ -403,6 +403,14 @@ inline std::string StringifyFidl<fuchsia_hardware_platform_bus::Iommu>(
       ss << "arm_smmu: { base_address: 0x" << std::hex << iommu.arm_smmu()->base_address()
          << std::dec << " }";
       break;
+    case fuchsia_hardware_platform_bus::Iommu::Tag::kStubWindow:
+      ss << "stub_window: { windows: [" << std::hex;
+      for (const auto& window : iommu.stub_window()->windows()) {
+        ss << " { cpu_base: 0x" << window.cpu_base() << ", bus_base: 0x" << window.bus_base()
+           << ", size: 0x" << window.size() << " }";
+      }
+      ss << std::dec << " ] }";
+      break;
     default:
       ss << "<unknown union variant>";
   }

@@ -73,11 +73,7 @@ zx::result<> PublisherDev::AddCompositeNodeSpec(
 zx::result<> PublisherDev::RegisterIommu(uint32_t iommu_id,
                                          fuchsia_hardware_platform_bus::Iommu iommu) {
   fdf::Arena arena('PBUS');
-  auto iommu_wire = iommu.stub_iommu()
-                        ? fuchsia_hardware_platform_bus::wire::Iommu::WithStubIommu({})
-                        : fuchsia_hardware_platform_bus::wire::Iommu::WithArmSmmu(
-                              arena, iommu.arm_smmu()->base_address());
-  auto result = pbus_.buffer(arena)->RegisterIommu(iommu_id, iommu_wire);
+  auto result = pbus_.buffer(arena)->RegisterIommu(iommu_id, fidl::ToWire(arena, iommu));
   if (!result.ok()) {
     fdf::error("Failed to publish iommu: {} : {}", iommu_id, result.FormatDescription());
     return zx::error(result.status());

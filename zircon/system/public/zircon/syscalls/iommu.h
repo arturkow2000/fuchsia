@@ -18,6 +18,7 @@ __BEGIN_CDECLS
 #define ZX_IOMMU_TYPE_STUB 0
 #define ZX_IOMMU_TYPE_INTEL 1
 #define ZX_IOMMU_TYPE_ARM_SMMU 2
+#define ZX_IOMMU_TYPE_STUB_WINDOW 3
 
 // Data structures for creating a stub IOMMU instance
 typedef struct zx_iommu_desc_stub {
@@ -97,6 +98,18 @@ typedef struct zx_iommu_desc_arm_smmu {
   // Physical base address of the SMMU registers.
   uint64_t register_base;
 } zx_iommu_desc_arm_smmu_t;
+
+// Data structures for creating a stub IOMMU instance for a bus which sees system
+// memory at fixed offsets, through one or more windows.
+//
+// The descriptor is an array of one or more zx_iommu_desc_stub_window_t. All of
+// the fields must be page aligned, and |size| must not be zero. The windows must
+// not overlap, neither as seen by the CPU nor as seen by the devices.
+typedef struct zx_iommu_desc_stub_window {
+  uint64_t cpu_base;  // Physical address of the start of the window, as seen by the CPU.
+  uint64_t bus_base;  // Address of the start of the window, as seen by the devices on the bus.
+  uint64_t size;      // Size of the window in bytes.
+} zx_iommu_desc_stub_window_t;
 
 __END_CDECLS
 

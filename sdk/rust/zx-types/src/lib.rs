@@ -3388,12 +3388,22 @@ pub struct zx_iommu_desc_stub_t {
     padding1: PadByte,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "zerocopy", derive(FromBytes, IntoBytes, Immutable, KnownLayout))]
+pub struct zx_iommu_desc_stub_window_t {
+    pub cpu_base: u64,
+    pub bus_base: u64,
+    pub size: u64,
+}
+
 pub const ZX_IOMMU_MAX_DESC_LEN: usize = 4096;
 
 multiconst!(u32, [
     ZX_IOMMU_TYPE_STUB = 0;
     ZX_IOMMU_TYPE_INTEL = 1;
     ZX_IOMMU_TYPE_ARM_SMMU = 2;
+    ZX_IOMMU_TYPE_STUB_WINDOW = 3;
 ]);
 
 pub const ZX_SAMPLER_MIN_PERIOD: zx_duration_t = 10_000;

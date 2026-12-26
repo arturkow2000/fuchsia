@@ -10,13 +10,13 @@
 use core::pin::Pin;
 
 use fbl::{
-    DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
+    Array, DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
     Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
 };
 use ksync::{KCell, KMutex, LockToken, PhantomMutex};
 use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
-use zx_types::ZX_MAX_NAME_LEN;
+use zx_types::{ZX_MAX_NAME_LEN, zx_iommu_desc_stub_window_t};
 
 use crate::iommu::{
     ALL_PERM_FLAGS, BtiPageLeakReason, QueryAddressResult, RequireContiguousMapping,
@@ -25,17 +25,137 @@ use crate::iommu::{
 use crate::ksync_kernel::TrackedSpinlock;
 use crate::vm::pinned_vm_object::PinnedVmObject;
 
-/// Stub IOMMU controller that performs no hardware address translation.
+/// A window through which the devices on a bus see system memory, at a fixed offset from its
+/// physical addresses.
+#[derive(Clone, Copy, Debug, Default)]
+struct StubWindow {
+    cpu_base: u64,
+    bus_base: u64,
+    size: u64,
+}
+
+impl StubWindow {
+    /// The size of a `zx_iommu_desc_stub_window_t`.
+    const DESC_SIZE: usize = core::mem::size_of::<zx_iommu_desc_stub_window_t>();
+
+    /// The window that maps every physical address to itself.
+    const IDENTITY: Self = Self { cpu_base: 0, bus_base: 0, size: u64::MAX };
+
+    /// Parses the bytes of a `zx_iommu_desc_stub_window_t`.
+    fn from_bytes(bytes: &[u8; Self::DESC_SIZE]) -> Result<Self, Status> {
+        const U64_SIZE: usize = core::mem::size_of::<u64>();
+        zr::static_assert!(
+            core::mem::size_of::<zx_iommu_desc_stub_window_t>() == 3 * U64_SIZE
+                && core::mem::offset_of!(zx_iommu_desc_stub_window_t, cpu_base) == 0
+                && core::mem::offset_of!(zx_iommu_desc_stub_window_t, bus_base) == U64_SIZE
+                && core::mem::offset_of!(zx_iommu_desc_stub_window_t, size) == 2 * U64_SIZE
+        );
+        let (fields, _) = bytes.as_chunks::<U64_SIZE>();
+        let [cpu_base, bus_base, size] = [0, 1, 2].map(|i| u64::from_ne_bytes(fields[i]));
+
+        let aligned = [cpu_base, bus_base, size].iter().all(|v| page::is_aligned(*v as usize));
+        if !aligned
+            || size == 0
+            || cpu_base.checked_add(size).is_none()
+            || bus_base.checked_add(size).is_none()
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        Ok(Self { cpu_base, bus_base, size })
+    }
+
+    // The window doesn't wrap around, so neither do the ends.
+
+    /// The physical address of the end of the window.
+    const fn cpu_end(&self) -> u64 {
+        self.cpu_base + self.size
+    }
+
+    /// The bus address of the end of the window.
+    const fn bus_end(&self) -> u64 {
+        self.bus_base + self.size
+    }
+
+    /// Whether the window has the physical address `paddr`.
+    const fn contains(&self, paddr: u64) -> bool {
+        self.cpu_base <= paddr && paddr < self.cpu_end()
+    }
+
+    /// Whether the windows have any physical address or any bus address in common.
+    const fn overlaps(&self, other: &Self) -> bool {
+        (self.cpu_base < other.cpu_end() && other.cpu_base < self.cpu_end())
+            || (self.bus_base < other.bus_end() && other.bus_base < self.bus_end())
+    }
+}
+
+/// Stub IOMMU controller for buses with no hardware address translation under the kernel's control.
 #[fbl::ref_counted]
 #[pin_data]
 #[derive(Recyclable)]
 #[repr(C)]
-pub struct StubIommu {}
+pub struct StubIommu {
+    /// The windows that devices see memory through. They don't overlap, and never change.
+    windows: Array<StubWindow>,
+}
+
+// SAFETY: `StubIommu` owns `windows`, which is plain data.
+unsafe impl Send for StubIommu {}
+// SAFETY: `windows` is never mutated after construction.
+unsafe impl Sync for StubIommu {}
 
 impl StubIommu {
-    /// Creates a new [`StubIommu`] instance.
+    /// Creates a new [`StubIommu`] instance for devices that see physical addresses.
     pub(super) fn create() -> Result<RefPtr<Self>, Status> {
-        pin_make_ref_counted!(Self {}).map_err(|_| Status::NO_MEMORY)
+        let mut windows = Array::<StubWindow>::try_new(1).map_err(|_| Status::NO_MEMORY)?;
+        windows[0] = StubWindow::IDENTITY;
+        pin_make_ref_counted!(Self { windows }).map_err(|_| Status::NO_MEMORY)
+    }
+
+    /// Creates a new [`StubIommu`] instance for devices that see memory through the windows in
+    /// `desc`, the bytes of an array of `zx_iommu_desc_stub_window_t`.
+    pub(super) fn create_with_windows(desc: &[u8]) -> Result<RefPtr<Self>, Status> {
+        let (descs, rest) = desc.as_chunks::<{ StubWindow::DESC_SIZE }>();
+        if descs.is_empty() || !rest.is_empty() {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        let mut windows =
+            Array::<StubWindow>::try_new(descs.len()).map_err(|_| Status::NO_MEMORY)?;
+        for (i, bytes) in descs.iter().enumerate() {
+            let window = StubWindow::from_bytes(bytes)?;
+            if windows[..i].iter().any(|other| window.overlaps(other)) {
+                return Err(Status::INVALID_ARGS);
+            }
+            windows[i] = window;
+        }
+        pin_make_ref_counted!(Self { windows }).map_err(|_| Status::NO_MEMORY)
+    }
+
+    /// Returns the address at which the bus sees `paddr`, and how many of the `size` bytes there
+    /// are contiguous on the bus. Page-aligned ranges are only ever split at page boundaries.
+    ///
+    /// Returns `None` if any of the `size` bytes is outside of all the windows.
+    fn translate(&self, paddr: u64, size: u64) -> Option<(u64, u64)> {
+        let find = |paddr| self.windows.iter().find(|window| window.contains(paddr));
+
+        let end = paddr.checked_add(size)?;
+        let first = find(paddr)?;
+        // The end of the bytes that are contiguous on the bus with those at `paddr`.
+        let mut contiguous_end = first.cpu_end();
+
+        // The rest of the range may be in other windows. As windows don't overlap, one that has the
+        // end of another starts there.
+        let mut last = first;
+        while last.cpu_end() < end {
+            let next = find(last.cpu_end())?;
+            if contiguous_end == last.cpu_end() && next.bus_base == last.bus_end() {
+                contiguous_end = next.cpu_end();
+            }
+            last = next;
+        }
+
+        let bus_addr = first.bus_base + (paddr - first.cpu_base);
+        Some((bus_addr, contiguous_end.min(end) - paddr))
     }
 
     /// Creates a new [`StubBti`] bound to this [`StubIommu`].
@@ -226,10 +346,16 @@ impl StubBti {
 
         let vmo = pinned_vmo.vmo().ok_or(Status::INVALID_ARGS)?;
 
-        // If the user requires a continuous mapping, then our pinned VMO has to be contiguous as we
-        // have no MMU to perform HW translation for us.
+        // If the user requires a continuous mapping, then our pinned VMO has to be contiguous, both
+        // physically and on the bus, as we have no MMU to perform HW translation for us.
         if req_contig == RequireContiguousMapping::Yes {
-            vmo.lookup_contiguous(vmo_offset, vmo_size)?;
+            let paddr = vmo.lookup_contiguous(vmo_offset, vmo_size)?;
+            let (_, contiguous_size) =
+                self.iommu.translate(u64::from(paddr), vmo_size).ok_or(Status::OUT_OF_RANGE)?;
+            if contiguous_size < vmo_size {
+                // As `lookup_contiguous` reports a range that isn't physically contiguous.
+                return Err(Status::NOT_FOUND);
+            }
         }
 
         let pmt = StubPmt::create(RefPtr::from_ref(self), pinned_vmo)?;
@@ -775,7 +901,7 @@ impl StubPmt {
         self.list_node.in_container()
     }
 
-    /// Queries the physical address and contiguous size for `query_offset` and `query_size`.
+    /// Queries the device address and contiguous size for `query_offset` and `query_size`.
     pub(super) fn query_address(
         &self,
         query_offset: u64,
@@ -826,9 +952,15 @@ impl StubPmt {
         for attempt in 0..2 {
             match vmo.lookup_contiguous(query_offset, query_size as u64) {
                 Ok(paddr) => {
-                    let device_vaddr = u64::from(paddr);
+                    // The range may cross into a window at another offset, and so be contiguous
+                    // on the bus only in part. The caller queries again for the rest.
+                    let (device_vaddr, size) = self
+                        .owner
+                        .iommu
+                        .translate(u64::from(paddr), query_size as u64)
+                        .ok_or(Status::OUT_OF_RANGE)?;
                     debug_assert_ne!(device_vaddr, crate::iommu::INVALID_PADDR);
-                    return Ok(QueryAddressResult { device_vaddr, size: query_size });
+                    return Ok(QueryAddressResult { device_vaddr, size: size as usize });
                 }
                 Err(status) => {
                     // Tolerate errors other than INVALID_ARGS or OUT_OF_RANGE only if this is the

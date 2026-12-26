@@ -604,4 +604,220 @@ TEST(Bti, InvalidPinArgs) {
   }
 }
 
+zx::result<zx::iommu> CreateStubWindowsIommu(
+    const std::vector<zx_iommu_desc_stub_window_t>& windows) {
+  zx::result iommu_resource = standalone::GetSystemResourceWithBase(standalone::GetSystemResource(),
+                                                                    ZX_RSRC_SYSTEM_IOMMU_BASE);
+  if (iommu_resource.is_error()) {
+    return iommu_resource.take_error();
+  }
+  zx::iommu iommu;
+  zx_status_t status =
+      zx::iommu::create(*iommu_resource, ZX_IOMMU_TYPE_STUB_WINDOW, windows.data(),
+                        windows.size() * sizeof(zx_iommu_desc_stub_window_t), &iommu);
+  return zx::make_result(status, std::move(iommu));
+}
+
+zx::result<zx::iommu> CreateStubWindowIommu(const zx_iommu_desc_stub_window_t& window) {
+  return CreateStubWindowsIommu({window});
+}
+
+TEST(Bti, StubWindowInvalidDesc) {
+  const uint64_t kPageSize = zx_system_get_page_size();
+  const uint64_t kLastPage = 0 - kPageSize;
+
+  EXPECT_OK(CreateStubWindowIommu({.cpu_base = 0, .bus_base = 0, .size = kPageSize}));
+  // Empty.
+  EXPECT_STATUS(ZX_ERR_INVALID_ARGS,
+                CreateStubWindowIommu({.cpu_base = 0, .bus_base = 0, .size = 0}).status_value());
+  // Unaligned.
+  EXPECT_STATUS(
+      ZX_ERR_INVALID_ARGS,
+      CreateStubWindowIommu({.cpu_base = 1, .bus_base = 0, .size = kPageSize}).status_value());
+  EXPECT_STATUS(
+      ZX_ERR_INVALID_ARGS,
+      CreateStubWindowIommu({.cpu_base = 0, .bus_base = 1, .size = kPageSize}).status_value());
+  EXPECT_STATUS(
+      ZX_ERR_INVALID_ARGS,
+      CreateStubWindowIommu({.cpu_base = 0, .bus_base = 0, .size = kPageSize + 1}).status_value());
+  // Wraps around.
+  EXPECT_STATUS(ZX_ERR_INVALID_ARGS,
+                CreateStubWindowIommu({.cpu_base = kLastPage, .bus_base = 0, .size = 2 * kPageSize})
+                    .status_value());
+  EXPECT_STATUS(ZX_ERR_INVALID_ARGS,
+                CreateStubWindowIommu({.cpu_base = 0, .bus_base = kLastPage, .size = 2 * kPageSize})
+                    .status_value());
+
+  // Wrong size of descriptor.
+  zx::result iommu_resource = standalone::GetSystemResourceWithBase(standalone::GetSystemResource(),
+                                                                    ZX_RSRC_SYSTEM_IOMMU_BASE);
+  ASSERT_OK(iommu_resource);
+  zx_iommu_desc_stub_window_t desc{.cpu_base = 0, .bus_base = 0, .size = kPageSize};
+  zx::iommu iommu;
+  EXPECT_STATUS(ZX_ERR_INVALID_ARGS, zx::iommu::create(*iommu_resource, ZX_IOMMU_TYPE_STUB_WINDOW,
+                                                       &desc, sizeof(desc) - 1, &iommu));
+}
+
+TEST(Bti, StubWindowInvalidWindows) {
+  const uint64_t kPageSize = zx_system_get_page_size();
+  using Windows = std::vector<zx_iommu_desc_stub_window_t>;
+
+  // Adjacent on both sides, in either order.
+  EXPECT_OK(CreateStubWindowsIommu(Windows{
+      {.cpu_base = 0, .bus_base = kPageSize, .size = kPageSize},
+      {.cpu_base = kPageSize, .bus_base = 0, .size = kPageSize},
+  }));
+  // As many as fit in a descriptor.
+  Windows windows;
+  for (size_t i = 0; i < ZX_IOMMU_MAX_DESC_LEN / sizeof(windows[0]); i++) {
+    windows.push_back({.cpu_base = i * kPageSize, .bus_base = i * kPageSize, .size = kPageSize});
+  }
+  EXPECT_OK(CreateStubWindowsIommu(windows));
+
+  // None.
+  EXPECT_STATUS(ZX_ERR_INVALID_ARGS, CreateStubWindowsIommu(Windows{}).status_value());
+  // The second is invalid.
+  EXPECT_STATUS(
+      ZX_ERR_INVALID_ARGS,
+      CreateStubWindowsIommu(Windows{
+                                 {.cpu_base = 0, .bus_base = 0, .size = kPageSize},
+                                 {.cpu_base = kPageSize, .bus_base = kPageSize, .size = 0},
+                             })
+          .status_value());
+  // Overlap for the CPU.
+  EXPECT_STATUS(ZX_ERR_INVALID_ARGS,
+                CreateStubWindowsIommu(
+                    Windows{
+                        {.cpu_base = 0, .bus_base = 0, .size = 2 * kPageSize},
+                        {.cpu_base = kPageSize, .bus_base = 2 * kPageSize, .size = kPageSize},
+                    })
+                    .status_value());
+  // Overlap on the bus.
+  EXPECT_STATUS(ZX_ERR_INVALID_ARGS,
+                CreateStubWindowsIommu(
+                    Windows{
+                        {.cpu_base = 0, .bus_base = 0, .size = 2 * kPageSize},
+                        {.cpu_base = 2 * kPageSize, .bus_base = kPageSize, .size = kPageSize},
+                    })
+                    .status_value());
+}
+
+TEST(Bti, StubWindowPin) {
+  constexpr size_t kPageCount = 4;
+  const uint64_t kPageSize = zx_system_get_page_size();
+  const uint64_t kVmoSize = kPageSize * kPageCount;
+  constexpr uint64_t kBusBase = 0x10'0000'0000;
+
+  // The physical addresses of a contiguous VMO, from an identity mapped BTI.
+  zx::result identity = CreateStubWindowIommu({.cpu_base = 0, .bus_base = 0, .size = 1ul << 52});
+  ASSERT_OK(identity);
+  zx::bti identity_bti;
+  ASSERT_OK(zx::bti::create(*identity, 0, 0xdeadbeef, &identity_bti));
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create_contiguous(identity_bti, kVmoSize, 0, &vmo));
+  zx_paddr_t base;
+  zx::pmt pmt;
+  ASSERT_OK(
+      identity_bti.pin(ZX_BTI_PERM_READ | ZX_BTI_CONTIGUOUS, vmo, 0, kVmoSize, &base, 1, &pmt));
+  ASSERT_OK(pmt.unpin());
+
+  // A window onto all the pages of the VMO but the last.
+  zx::result iommu =
+      CreateStubWindowIommu({.cpu_base = base, .bus_base = kBusBase, .size = kVmoSize - kPageSize});
+  ASSERT_OK(iommu);
+  zx::bti bti;
+  ASSERT_OK(zx::bti::create(*iommu, 0, 0xdeadbeef, &bti));
+
+  zx_paddr_t paddrs[kPageCount];
+  ASSERT_OK(bti.pin(ZX_BTI_PERM_READ, vmo, 0, kVmoSize - kPageSize, paddrs, kPageCount - 1, &pmt));
+  for (size_t i = 0; i < kPageCount - 1; i++) {
+    EXPECT_EQ(paddrs[i], kBusBase + i * kPageSize);
+  }
+  ASSERT_OK(pmt.unpin());
+
+  ASSERT_OK(
+      bti.pin(ZX_BTI_PERM_READ | ZX_BTI_CONTIGUOUS, vmo, kPageSize, kPageSize, paddrs, 1, &pmt));
+  EXPECT_EQ(paddrs[0], kBusBase + kPageSize);
+  ASSERT_OK(pmt.unpin());
+
+  // The last page is outside of the window, alone or not.
+  EXPECT_STATUS(ZX_ERR_OUT_OF_RANGE,
+                bti.pin(ZX_BTI_PERM_READ, vmo, kVmoSize - kPageSize, kPageSize, paddrs, 1, &pmt));
+  EXPECT_STATUS(ZX_ERR_OUT_OF_RANGE,
+                bti.pin(ZX_BTI_PERM_READ, vmo, 0, kVmoSize, paddrs, kPageCount, &pmt));
+  EXPECT_STATUS(ZX_ERR_OUT_OF_RANGE,
+                bti.pin(ZX_BTI_PERM_READ | ZX_BTI_CONTIGUOUS, vmo, 0, kVmoSize, paddrs, 1, &pmt));
+
+  // The failed pins left nothing pinned or quarantined, so the BTI still works.
+  zx_info_bti_t info;
+  ASSERT_OK(bti.get_info(ZX_INFO_BTI, &info, sizeof(info), nullptr, nullptr));
+  EXPECT_EQ(info.pmo_count, 0);
+  EXPECT_EQ(info.quarantine_count, 0);
+  ASSERT_OK(bti.pin(ZX_BTI_PERM_READ, vmo, 0, kPageSize, paddrs, 1, &pmt));
+  ASSERT_OK(pmt.unpin());
+}
+
+TEST(Bti, StubWindowPinMultipleWindows) {
+  constexpr size_t kPageCount = 4;
+  const uint64_t kPageSize = zx_system_get_page_size();
+  const uint64_t kVmoSize = kPageSize * kPageCount;
+  constexpr uint64_t kBusBase0 = 0x10'0000'0000;
+  constexpr uint64_t kBusBase1 = 0x20'0000'0000;
+
+  // The physical addresses of a contiguous VMO, from an identity mapped BTI.
+  zx::result identity = CreateStubWindowIommu({.cpu_base = 0, .bus_base = 0, .size = 1ul << 52});
+  ASSERT_OK(identity);
+  zx::bti identity_bti;
+  ASSERT_OK(zx::bti::create(*identity, 0, 0xdeadbeef, &identity_bti));
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create_contiguous(identity_bti, kVmoSize, 0, &vmo));
+  zx_paddr_t base;
+  zx::pmt pmt;
+  ASSERT_OK(
+      identity_bti.pin(ZX_BTI_PERM_READ | ZX_BTI_CONTIGUOUS, vmo, 0, kVmoSize, &base, 1, &pmt));
+  ASSERT_OK(pmt.unpin());
+
+  // The first page is in a window, the next two are in two others that are contiguous on the bus,
+  // and the last is in none.
+  zx::result iommu = CreateStubWindowsIommu(std::vector<zx_iommu_desc_stub_window_t>{
+      {.cpu_base = base + 2 * kPageSize, .bus_base = kBusBase1 + kPageSize, .size = kPageSize},
+      {.cpu_base = base, .bus_base = kBusBase0, .size = kPageSize},
+      {.cpu_base = base + kPageSize, .bus_base = kBusBase1, .size = kPageSize},
+  });
+  ASSERT_OK(iommu);
+  zx::bti bti;
+  ASSERT_OK(zx::bti::create(*iommu, 0, 0xdeadbeef, &bti));
+
+  zx_paddr_t paddrs[kPageCount];
+  for (uint32_t options : {0u, ZX_BTI_COMPRESS}) {
+    ASSERT_OK(bti.pin(ZX_BTI_PERM_READ | options, vmo, 0, 3 * kPageSize, paddrs, 3, &pmt));
+    EXPECT_EQ(paddrs[0], kBusBase0);
+    EXPECT_EQ(paddrs[1], kBusBase1);
+    EXPECT_EQ(paddrs[2], kBusBase1 + kPageSize);
+    ASSERT_OK(pmt.unpin());
+  }
+
+  // Contiguous on the bus, although in two windows.
+  ASSERT_OK(bti.pin(ZX_BTI_PERM_READ | ZX_BTI_CONTIGUOUS, vmo, kPageSize, 2 * kPageSize, paddrs, 1,
+                    &pmt));
+  EXPECT_EQ(paddrs[0], kBusBase1);
+  ASSERT_OK(pmt.unpin());
+
+  // Not contiguous on the bus.
+  EXPECT_STATUS(ZX_ERR_INVALID_ARGS, bti.pin(ZX_BTI_PERM_READ | ZX_BTI_CONTIGUOUS, vmo, 0,
+                                             2 * kPageSize, paddrs, 1, &pmt));
+
+  // The last page is outside of all the windows.
+  EXPECT_STATUS(ZX_ERR_OUT_OF_RANGE,
+                bti.pin(ZX_BTI_PERM_READ, vmo, 0, kVmoSize, paddrs, kPageCount, &pmt));
+  EXPECT_STATUS(ZX_ERR_OUT_OF_RANGE,
+                bti.pin(ZX_BTI_PERM_READ | ZX_BTI_CONTIGUOUS, vmo, 0, kVmoSize, paddrs, 1, &pmt));
+
+  // The failed pins left nothing pinned or quarantined.
+  zx_info_bti_t info;
+  ASSERT_OK(bti.get_info(ZX_INFO_BTI, &info, sizeof(info), nullptr, nullptr));
+  EXPECT_EQ(info.pmo_count, 0);
+  EXPECT_EQ(info.quarantine_count, 0);
+}
+
 }  // namespace

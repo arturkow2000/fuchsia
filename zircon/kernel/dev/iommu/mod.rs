@@ -116,6 +116,9 @@ impl Iommu {
                     StubIommu::create().map(Self::Stub)
                 }
             }
+            zx_types::ZX_IOMMU_TYPE_STUB_WINDOW => {
+                StubIommu::create_with_windows(desc).map(Self::Stub)
+            }
             #[cfg(target_arch = "aarch64")]
             zx_types::ZX_IOMMU_TYPE_ARM_SMMU => match crate::arm_smmu::v2::SmmuV2::fetch(desc)? {
                 Some(smmu) => Ok(Self::ArmSmmuV2(smmu)),

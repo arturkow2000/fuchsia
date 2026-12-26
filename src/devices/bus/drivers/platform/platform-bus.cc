@@ -26,6 +26,7 @@
 #include <zircon/system/public/zircon/syscalls-next.h>
 
 #include <string>
+#include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
@@ -526,6 +527,28 @@ void PlatformBus::RegisterIommu(RegisterIommuRequestView request, fdf::Arena& ar
       return;
     }
     fdf::info("Registered arm smmu {}", request->iommu_id);
+  } else if (request->iommu.is_stub_window()) {
+    static_assert(fhpb::kMaxStubWindows ==
+                  ZX_IOMMU_MAX_DESC_LEN / sizeof(zx_iommu_desc_stub_window_t));
+    std::vector<zx_iommu_desc_stub_window_t> descs;
+    for (const auto& window : request->iommu.stub_window().windows) {
+      descs.push_back({
+          .cpu_base = window.cpu_base,
+          .bus_base = window.bus_base,
+          .size = window.size,
+      });
+    }
+    zx_status_t status = zx::iommu::create(*resource, ZX_IOMMU_TYPE_STUB_WINDOW, descs.data(),
+                                           descs.size() * sizeof(descs[0]), &iommu);
+    if (status != ZX_OK) {
+      fdf::error("Failed to create iommu {}", zx_status_get_string(status));
+      completer.buffer(arena).ReplyError(status);
+      return;
+    }
+    for (const auto& desc : descs) {
+      fdf::info("Registered stub iommu {}: CPU {:#x} -> bus {:#x}, size {:#x}", request->iommu_id,
+                desc.cpu_base, desc.bus_base, desc.size);
+    }
   } else {
     fdf::error("Iommu for index {} using unsupported type", request->iommu_id);
     completer.buffer(arena).ReplyError(ZX_ERR_NOT_SUPPORTED);

@@ -353,6 +353,7 @@ void PrettyPrinter::DisplayIommuType(uint32_t type) {
   switch (type) {
     IommuTypeCase(ZX_IOMMU_TYPE_STUB);
     IommuTypeCase(ZX_IOMMU_TYPE_INTEL);
+    IommuTypeCase(ZX_IOMMU_TYPE_STUB_WINDOW);
     default:
       *this << type << ResetColor;
       return;
