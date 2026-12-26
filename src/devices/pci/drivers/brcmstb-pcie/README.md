@@ -92,6 +92,4 @@ latched by the GIC rather than lost.
 * Hot-plug. The bus driver doesn't support it either.
 * MSIs without a MIP: PCIe0 has an MSI controller of its own instead.
 * Legacy interrupts.
-* DMA. The devices see RAM at `0x10_0000_0000` (the inbound windows), but the BTI hands out CPU
-  addresses.
 * The VDM QoS map (`brcm,vdm-qos-map` in the devicetree).

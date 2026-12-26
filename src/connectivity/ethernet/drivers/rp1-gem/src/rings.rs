@@ -18,7 +18,7 @@ use dma_buffer::{
 };
 use zx::Status;
 
-use crate::dma::{DmaRanges, Segment};
+use crate::dma::Segment;
 use crate::registers::{RxAddr, RxStatus, TxCtrl};
 
 /// The words of a descriptor.
@@ -61,7 +61,7 @@ pub struct Descriptors {
 }
 
 impl Descriptors {
-    pub fn new(bti: &zx::Bti, ranges: &DmaRanges) -> Result<Self, Status> {
+    pub fn new(bti: &zx::Bti) -> Result<Self, Status> {
         let buffer = ContiguousBuffer::new_with_options(
             bti,
             &fuchsia_runtime::vmar_root_self(),
@@ -70,17 +70,14 @@ impl Descriptors {
             CacheOptions::Disabled,
         )?
         .into_shared::<DmaU32>();
-        let device_address = ranges.device_address(buffer.phys() as u64, SIZE as u64);
-        let device_address = match device_address {
-            // The rings must share their high 32 bits.
-            Ok(address) if split(address).1 == split(address + SIZE as u64 - 1).1 => address,
-            result => {
-                log::error!("Can't put the descriptors at {result:?}");
-                // SAFETY: The controller doesn't know about the buffer.
-                let _ = unsafe { buffer.unpin() };
-                return Err(Status::OUT_OF_RANGE);
-            }
-        };
+        let device_address = buffer.phys() as u64;
+        // The rings must share their high 32 bits.
+        if split(device_address).1 != split(device_address + SIZE as u64 - 1).1 {
+            log::error!("Can't put the descriptors at {device_address:#x}");
+            // SAFETY: The controller doesn't know about the buffer.
+            let _ = unsafe { buffer.unpin() };
+            return Err(Status::OUT_OF_RANGE);
+        }
         Ok(Self { buffer: Some(buffer), device_address })
     }
 
@@ -352,12 +349,8 @@ mod tests {
     use super::*;
     use fake_bti::FakeBti;
 
-    /// Where the fake BTI says the descriptors are, as the controller sees them.
-    const DEVICE_ADDRESS: u64 = 0x10_0000_0000;
-
     fn descriptors(bti: &FakeBti) -> Descriptors {
-        let ranges = DmaRanges::from_triples(&[DEVICE_ADDRESS as i64, 0, 0x10_0000_0000]).unwrap();
-        Descriptors::new(bti, &ranges).unwrap()
+        Descriptors::new(bti).unwrap()
     }
 
     fn words(d: &[DmaU32]) -> [u32; 3] {
@@ -373,7 +366,7 @@ mod tests {
     fn layout() {
         let bti = FakeBti::create().unwrap();
         let mut desc = descriptors(&bti);
-        let base = DEVICE_ADDRESS + FakeBti::phys_addr() as u64;
+        let base = FakeBti::phys_addr() as u64;
         assert_eq!(desc.rx_ring_address(), base);
         assert_eq!(desc.tx_ring_address(), base + 128 * 16);
         assert_eq!(desc.tieoff_address(), base + (128 + 512) * 16);

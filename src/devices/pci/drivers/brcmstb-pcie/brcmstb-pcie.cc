@@ -804,9 +804,8 @@ zx::result<> BrcmstbPcie::Serve(std::vector<fuchsia_driver_framework::Offer>& of
 }
 
 void BrcmstbPcie::GetBti(GetBtiRequestView request, GetBtiCompleter::Sync& completer) {
-  // All the devices share the BTI of the controller.
-  // TODO: The devices see RAM at other addresses than the CPU (the
-  // inbound windows), which the BTI doesn't account for.
+  // All the devices share the BTI of the controller. The board gives one whose addresses are those
+  // that the devices see RAM at, through the inbound windows.
   if (request->index != 0) {
     completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
     return;

@@ -48,14 +48,6 @@ namespace rpi5_dt {
 // of them, as Linux's `of_get_mac_address` takes; the firmware fills in `local-mac-address`):
 // - `fuchsia.boot.metadata.MacAddressMetadata`.
 //
-// And for each peripheral:
-// - `fuchsia.driver.metadata.Dictionary`, with `dma-ranges`: how its bus masters see the system
-//   bus, as (device address, CPU address, size) triples. They're the `dma-ranges` of `rp1` (RP1's
-//   bus to PCI) composed with the ones of the PCIe controller (PCI to the CPU), as Linux's
-//   `of_dma_get_range` translates them, PCI address spaces (`phys.hi`) included. RP1 sees RAM at
-//   0x10_0000_0000, which a BTI doesn't account for, so the drivers translate the addresses they
-//   pin with them.
-//
 // Only the references to the RP1 clock controller are used: the other clocks that RP1's
 // peripherals use (from the firmware) aren't served through it.
 class Rp1Visitor : public fdf_devicetree::Visitor {
@@ -103,13 +95,6 @@ class Rp1Visitor : public fdf_devicetree::Visitor {
     uint64_t size;
   };
 
-  // A window of how RP1's bus masters see the system bus.
-  struct DmaRange {
-    uint64_t device_address;
-    uint64_t cpu_address;
-    uint64_t size;
-  };
-
   struct Controller {
     fdf_devicetree::Phandle phandle;
     // The offset of its registers in RP1's address space.
@@ -121,8 +106,6 @@ class Rp1Visitor : public fdf_devicetree::Visitor {
   std::optional<uint64_t> Offset(fdf_devicetree::Node& node) const;
   zx::result<> AddClockMetadata(fdf_devicetree::Node& rp1, const Controller& controller);
   zx::result<> AddPeripheralMetadata(fdf_devicetree::Node& node, uint64_t offset);
-  // Returns RP1's DMA windows, from the `dma-ranges` of `rp1` and of its PCIe controller.
-  static zx::result<std::vector<DmaRange>> DmaRanges(fdf_devicetree::Node& rp1);
 
   // Returns the entries of the phandle array `property` of `node` whose provider has
   // `#clock-cells`, with nullopt for a null phandle. Fails if a phandle doesn't resolve.
@@ -134,7 +117,6 @@ class Rp1Visitor : public fdf_devicetree::Visitor {
   uint32_t rp1_address_cells_ = 0;
   uint32_t rp1_size_cells_ = 0;
   std::vector<Range> ranges_;
-  std::vector<DmaRange> dma_ranges_;
   std::optional<Controller> clock_controller_;
   // The clock references and assignments of the nodes below `rp1`, in devicetree order.
   std::vector<ClockReference> clock_references_;

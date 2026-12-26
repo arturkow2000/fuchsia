@@ -10,10 +10,8 @@
 //! register region (see the board driver's `Rp1Visitor`).
 //!
 //! The interrupts are RP1's MSI-X vectors, as edges (see `interrupts`). All the peripherals share
-//! RP1's BTI, the PCI function's: RP1's bus masters see system memory at other addresses than the
-//! CPU (0x10_0000_0000 for RAM), which a BTI doesn't account for, so their drivers translate the
-//! addresses they pin with the `dma-ranges` of their dictionary metadata. Power configuration and
-//! board info aren't available.
+//! RP1's BTI, the PCI function's: RP1's bus masters see RAM at its PCI addresses, which are what
+//! pinning memory with the BTI gives. Power configuration and board info aren't available.
 
 use crate::interrupts::Interrupts;
 use crate::peripherals::Peripheral;

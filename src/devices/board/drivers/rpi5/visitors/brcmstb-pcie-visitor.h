@@ -21,7 +21,8 @@ namespace rpi5_dt {
 // - `fuchsia.driver.metadata.Dictionary` metadata with `ranges` and `dma-ranges` (groups of the
 //   PCI address space, the PCI address, the CPU address and the size, with the CPU addresses
 //   translated to the root bus) and `max-link-speed`.
-// - A BTI for the devices behind it.
+// - A BTI for the devices behind it, of a stub IOMMU with the inbound window (`dma-ranges`) that
+//   RAM is in, so that pinning memory gives the PCI addresses that the devices see it at.
 // - If its `msi-parent` is a MIP (brcm,bcm2712-mip), the MIP, which the driver runs as its MSI
 //   controller: the MIP's platform device, with its registers (MMIO 0, from the MMIO visitor), as
 //   the "mip" composite parent, and in the metadata the PCI address that the devices write their

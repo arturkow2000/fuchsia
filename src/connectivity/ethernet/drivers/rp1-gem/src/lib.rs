@@ -33,7 +33,6 @@ use pdev::{PdevExt, PlatformDevice};
 use zx::Status;
 
 use crate::clocks::Clocks;
-use crate::dma::DmaRanges;
 use crate::gem::Gem;
 use crate::netdev::{Device, NetdevService, SharedDevice};
 use crate::phy::PHY_ADDR;
@@ -148,7 +147,6 @@ impl Driver for Rp1Gem {
             .inspect_err(|e| error!("Failed to map the GEM registers: {e}"))?;
         let regs = GemRegs::new(mmio);
         let devicetree_mac = devicetree_mac_address(&pdev).await?;
-        let ranges = DmaRanges::from_pdev(&pdev).await?;
         let bti =
             pdev.get_bti_by_id(0).await?.inspect_err(|e| error!("Failed to get the BTI: {e}"))?.bti;
         let interrupt = pdev
@@ -158,7 +156,7 @@ impl Driver for Rp1Gem {
             .irq;
 
         let mut clocks = Clocks::enable(&context).await?;
-        let (gem, mac) = match init(&clocks, regs, devicetree_mac, bti, ranges).await {
+        let (gem, mac) = match init(&clocks, regs, devicetree_mac, bti).await {
             Ok(result) => result,
             Err(status) => {
                 clocks.disable().await;
@@ -209,13 +207,12 @@ async fn init<M: Mmio>(
     mut regs: GemRegs<M>,
     devicetree_mac: Option<[u8; 6]>,
     bti: zx::Bti,
-    ranges: DmaRanges,
 ) -> Result<(Gem<M>, [u8; 6]), Status> {
     let pclk_hz =
         clocks.pclk_hz().await.inspect_err(|e| error!("Failed to get the rate of pclk: {e}"))?;
     info!("pclk at {pclk_hz} Hz");
     let mac = probe(&mut regs, pclk_hz, devicetree_mac).await?;
-    let gem = Gem::new(regs, bti, ranges).await?;
+    let gem = Gem::new(regs, bti).await?;
     Ok((gem, mac))
 }
 

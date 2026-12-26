@@ -5,7 +5,6 @@
 #include "src/devices/board/drivers/rpi5/visitors/rp1-visitor.h"
 
 #include <fidl/fuchsia.boot.metadata/cpp/fidl.h>
-#include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.clockimpl/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.platform.bus/cpp/fidl.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
@@ -29,12 +28,6 @@ namespace {
 namespace fpbus = fuchsia_hardware_platform_bus;
 namespace fclockimpl = fuchsia_hardware_clockimpl;
 namespace fbootmetadata = fuchsia_boot_metadata;
-namespace fmetadata = fuchsia_driver_metadata;
-
-constexpr char kDictionaryMetadataId[] = "fuchsia.driver.metadata.Dictionary";
-// The address space of a PCI address, in its `phys.hi` cell (IEEE 1275 PCI bus binding, `ss`).
-constexpr uint32_t kPciSpaceMask = 0x0300'0000;
-constexpr size_t kPciAddressCells = 3;
 
 constexpr char kClockControllerCompatible[] = "raspberrypi,rp1-clocks";
 constexpr char kPciService[] = "fuchsia.hardware.pci.Service";
@@ -158,14 +151,6 @@ zx::result<> Rp1Visitor::VisitRp1(fdf_devicetree::Node& node) {
   rp1_address_cells_ = *address_cells;
   rp1_size_cells_ = *size_cells;
 
-  zx::result dma_ranges = DmaRanges(node);
-  if (dma_ranges.is_error()) {
-    fdf::warn("RP1 node '{}' has invalid dma-ranges, its peripherals can't do DMA: {}", node.path(),
-              dma_ranges);
-  } else {
-    dma_ranges_ = std::move(dma_ranges.value());
-  }
-
   // The PCI bus driver's node of RP1's PCI function.
   node.AddNodeSpec(fuchsia_driver_framework::ParentSpec2{{
       .bind_rules =
@@ -255,92 +240,6 @@ zx::result<> Rp1Visitor::VisitChild(fdf_devicetree::Node& node) {
   return zx::ok();
 }
 
-zx::result<std::vector<Rp1Visitor::DmaRange>> Rp1Visitor::DmaRanges(fdf_devicetree::Node& rp1) {
-  // A window of a `dma-ranges`, with the PCI side's address space.
-  struct Window {
-    uint32_t space;
-    uint64_t pci_address;
-    uint64_t other_address;
-    uint64_t size;
-  };
-  // Reads `dma-ranges` of `node`, whose PCI addresses are on the child side if `pci_is_child`.
-  auto read = [](fdf_devicetree::Node& node, size_t child_cells, size_t parent_cells,
-                 size_t size_cells, bool pci_is_child) -> zx::result<std::vector<Window>> {
-    zx::result cells = node.GetProperty<std::vector<uint32_t>>("dma-ranges");
-    if (cells.is_error()) {
-      return cells.take_error();
-    }
-    const size_t entry_cells = child_cells + parent_cells + size_cells;
-    if (cells->size() % entry_cells != 0) {
-      return zx::error(ZX_ERR_INVALID_ARGS);
-    }
-    std::vector<Window> windows;
-    for (size_t i = 0; i < cells->size(); i += entry_cells) {
-      const size_t pci = pci_is_child ? i : i + child_cells;
-      const size_t other = pci_is_child ? i + child_cells : i;
-      const size_t other_cells = pci_is_child ? parent_cells : child_cells;
-      std::optional pci_address = ReadAddress(*cells, pci, kPciAddressCells);
-      std::optional other_address = ReadAddress(*cells, other, other_cells);
-      std::optional size = ReadCells(*cells, i + child_cells + parent_cells, size_cells);
-      if (!pci_address || !other_address || !size) {
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-      windows.push_back({.space = (*cells)[pci] & kPciSpaceMask,
-                         .pci_address = *pci_address,
-                         .other_address = *other_address,
-                         .size = *size});
-    }
-    return zx::ok(std::move(windows));
-  };
-
-  fdf_devicetree::Node* pcie = rp1.parent().GetNode();
-  fdf_devicetree::Node* root = pcie ? pcie->parent().GetNode() : nullptr;
-  if (!root) {
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-  zx::result rp1_address_cells = rp1.GetProperty<uint32_t>("#address-cells");
-  zx::result rp1_size_cells = rp1.GetProperty<uint32_t>("#size-cells");
-  zx::result pcie_address_cells = pcie->GetProperty<uint32_t>("#address-cells");
-  zx::result pcie_size_cells = pcie->GetProperty<uint32_t>("#size-cells");
-  zx::result root_address_cells = root->GetProperty<uint32_t>("#address-cells");
-  if (rp1_address_cells.is_error() || rp1_size_cells.is_error() || pcie_address_cells.is_error() ||
-      pcie_size_cells.is_error() || root_address_cells.is_error() ||
-      *pcie_address_cells != kPciAddressCells) {
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-  // RP1's bus to PCI, and PCI to the CPU.
-  zx::result rp1_windows =
-      read(rp1, *rp1_address_cells, kPciAddressCells, *rp1_size_cells, /*pci_is_child=*/false);
-  zx::result pcie_windows = read(*pcie, kPciAddressCells, *root_address_cells, *pcie_size_cells,
-                                 /*pci_is_child=*/true);
-  if (rp1_windows.is_error()) {
-    return rp1_windows.take_error();
-  }
-  if (pcie_windows.is_error()) {
-    return pcie_windows.take_error();
-  }
-
-  std::vector<DmaRange> ranges;
-  for (const Window& outer : *rp1_windows) {
-    for (const Window& inner : *pcie_windows) {
-      if (outer.space != inner.space) {
-        continue;
-      }
-      const uint64_t start = std::max(outer.pci_address, inner.pci_address);
-      const uint64_t end = std::min(outer.pci_address + outer.size, inner.pci_address + inner.size);
-      if (start >= end) {
-        continue;
-      }
-      ranges.push_back({
-          .device_address = outer.other_address + (start - outer.pci_address),
-          .cpu_address = inner.other_address + (start - inner.pci_address),
-          .size = end - start,
-      });
-    }
-  }
-  return zx::ok(std::move(ranges));
-}
-
 std::optional<uint64_t> Rp1Visitor::Offset(fdf_devicetree::Node& node) const {
   // Only the children of `rp1` are in its address space.
   fdf_devicetree::Node* parent = node.parent().GetNode();
@@ -399,24 +298,6 @@ zx::result<> Rp1Visitor::AddPeripheralMetadata(fdf_devicetree::Node& node, uint6
     fbootmetadata::MacAddressMetadata metadata{{.mac_address = fuchsia_net::MacAddress{*mac}}};
     zx::result persisted =
         Persist(metadata, MetadataId(offset, fbootmetadata::MacAddressMetadata::kSerializableName));
-    if (persisted.is_error()) {
-      return persisted.take_error();
-    }
-    peripheral_metadata_.push_back(std::move(persisted.value()));
-  }
-
-  if (!dma_ranges_.empty()) {
-    std::vector<int64_t> cells;
-    for (const DmaRange& range : dma_ranges_) {
-      cells.push_back(static_cast<int64_t>(range.device_address));
-      cells.push_back(static_cast<int64_t>(range.cpu_address));
-      cells.push_back(static_cast<int64_t>(range.size));
-    }
-    fmetadata::Dictionary dictionary;
-    dictionary.entries() = std::vector<fmetadata::DictionaryEntry>{
-        {"dma-ranges", fmetadata::DictionaryValue::WithInt64Vec(std::move(cells))},
-    };
-    zx::result persisted = Persist(dictionary, MetadataId(offset, kDictionaryMetadataId));
     if (persisted.is_error()) {
       return persisted.take_error();
     }

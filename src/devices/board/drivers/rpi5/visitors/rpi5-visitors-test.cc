@@ -246,7 +246,17 @@ TEST_P(Rpi5VisitorsTest, Pcie2) {
   ASSERT_NE(pcie, nullptr);
   EXPECT_EQ(MmioBases(*pcie), (std::vector<uint64_t>{0x10'0012'0000}));
   ASSERT_TRUE(pcie->bti().has_value());
-  EXPECT_EQ(pcie->bti()->size(), 1u);
+  ASSERT_EQ(pcie->bti()->size(), 1u);
+  // The IOMMU of the BTI translates to the addresses that the devices see RAM at.
+  const auto& iommus = publisher().GetIommus();
+  auto iommu = iommus.find((*pcie->bti())[0].iommu_id().value());
+  ASSERT_NE(iommu, iommus.end());
+  ASSERT_EQ(iommu->second.Which(), fpbus::Iommu::Tag::kStubWindow);
+  const std::vector<fpbus::StubWindow>& windows = iommu->second.stub_window()->windows();
+  ASSERT_EQ(windows.size(), 1u);
+  EXPECT_EQ(windows[0].cpu_base(), 0u);
+  EXPECT_EQ(windows[0].bus_base(), 0x10'0000'0000u);
+  EXPECT_EQ(windows[0].size(), 0x10'0000'0000u);
   // GIC SPIs 233 and 234, level-high, named after `interrupt-names`.
   ASSERT_TRUE(pcie->irq().has_value());
   ASSERT_EQ(pcie->irq()->size(), 2u);
@@ -455,30 +465,6 @@ TEST_P(Rpi5VisitorsTest, Rp1MacAddress) {
                    *rp1, std::string("100000/") +
                              fuchsia_boot_metadata::MacAddressMetadata::kSerializableName)
                    .has_value());
-}
-
-// How RP1's bus masters see the system bus: rp1's dma-ranges composed with the PCIe controller's.
-TEST_P(Rpi5VisitorsTest, Rp1DmaRanges) {
-  const fpbus::Node* rp1 = PbusNode("rp1");
-  ASSERT_NE(rp1, nullptr);
-  for (const char* peripheral : {"100000/", "18000/"}) {
-    std::optional dictionary =
-        GetMetadata<fmetadata::Dictionary>(*rp1, std::string(peripheral) + kDictionaryMetadataId);
-    ASSERT_TRUE(dictionary.has_value()) << peripheral;
-    const fmetadata::DictionaryValue* dma_ranges = Lookup(*dictionary, "dma-ranges");
-    ASSERT_NE(dma_ranges, nullptr);
-    ASSERT_TRUE(dma_ranges->int64_vec().has_value());
-    EXPECT_EQ(dma_ranges->int64_vec().value(), (std::vector<int64_t>{
-                                                   // RAM, through the 64-bit inbound window.
-                                                   0x10'0000'0000,
-                                                   0x0,
-                                                   0x10'0000'0000,
-                                                   // RP1's own peripherals, through BAR 1.
-                                                   0xc0'4000'0000,
-                                                   0x1f'0000'0000,
-                                                   0x40'0000,
-                                               }));
-  }
 }
 
 TEST_P(Rpi5VisitorsTest, SkippedNodes) {

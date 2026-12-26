@@ -32,9 +32,10 @@ constexpr char kMipCompatible[] = "brcm,bcm2712-mip";
 constexpr char kDictionaryMetadataId[] = "fuchsia.driver.metadata.Dictionary";
 // The cells of a PCI address: phys.hi (the space code and flags), then the 64-bit address.
 constexpr uint32_t kPciAddressCells = 3;
-// The IOMMU of the BTI of the devices behind the root complex. There is none: the platform bus
-// then gives a BTI of the dummy IOMMU.
-constexpr uint32_t kIommuId = 0;
+// The values that `Windows` returns for each window.
+constexpr size_t kWindowValues = 4;
+// The physical address of the start of RAM on the BCM2712.
+constexpr int64_t kRamBase = 0;
 // The number of MSIs of a MIP: its registers have a bit for each of 64 MSIs.
 constexpr uint32_t kMipMsiCount = 64;
 // The cell of the interrupt number in a GIC interrupt specifier.
@@ -83,6 +84,20 @@ std::optional<std::vector<int64_t>> Windows(const devicetree::PropertyDecoder& d
                                    static_cast<int64_t>(*cpu), static_cast<int64_t>(*size)});
   }
   return windows;
+}
+
+// Returns the inbound window that RAM is in, from the `dma-ranges` that `Windows` returned.
+std::optional<fpbus::StubWindow> RamWindow(const std::vector<int64_t>& dma_ranges) {
+  for (size_t i = 0; i < dma_ranges.size(); i += kWindowValues) {
+    if (dma_ranges[i + 2] == kRamBase) {
+      return fpbus::StubWindow{{
+          .cpu_base = static_cast<uint64_t>(dma_ranges[i + 2]),
+          .bus_base = static_cast<uint64_t>(dma_ranges[i + 1]),
+          .size = static_cast<uint64_t>(dma_ranges[i + 3]),
+      }};
+    }
+  }
+  return std::nullopt;
 }
 
 // The GIC interrupts of the MSIs of a MIP: MSI n is interrupt `first` + n.
@@ -205,6 +220,20 @@ zx::result<> BrcmstbPcieVisitor::Visit(fdf_devicetree::Node& node,
     return zx::ok();
   }
 
+  // The platform bus knows the IOMMU by the ID of the node.
+  if (std::optional window = RamWindow(*dma_ranges)) {
+    if (zx::result result = node.RegisterIommu(
+            node.id(),
+            fpbus::Iommu::WithStubWindow(fpbus::StubWindowIommu{{.windows = {*window}}}));
+        result.is_error()) {
+      return result.take_error();
+    }
+    node.AddBti(fpbus::Bti{{.iommu_id = node.id(), .bti_id = node.id()}});
+  } else {
+    // The driver needs a BTI, and fails to start.
+    fdf::warn("PCIe root complex '{}' has no RAM in its dma-ranges", node.name());
+  }
+
   RootComplex& root_complex = root_complexes_[node.id()];
   root_complex.entries.emplace_back("ranges",
                                     fmetadata::DictionaryValue::WithInt64Vec(std::move(*ranges)));
@@ -217,7 +246,6 @@ zx::result<> BrcmstbPcieVisitor::Visit(fdf_devicetree::Node& node,
   if (zx::result msi_parent = node.GetProperty<uint32_t>("msi-parent"); msi_parent.is_ok()) {
     root_complex.msi_parent = *msi_parent;
   }
-  node.AddBti(fpbus::Bti{{.iommu_id = kIommuId, .bti_id = node.id()}});
   return zx::ok();
 }
 

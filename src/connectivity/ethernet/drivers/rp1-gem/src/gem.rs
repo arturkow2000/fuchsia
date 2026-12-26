@@ -16,7 +16,7 @@ use log::{error, info, warn};
 use mmio::Mmio;
 use zx::Status;
 
-use crate::dma::{DmaRanges, PinnedVmo};
+use crate::dma::PinnedVmo;
 use crate::filter::{self, RxFilter};
 use crate::phy::{self, Link, Speed};
 use crate::registers::{
@@ -76,7 +76,6 @@ pub struct Region {
 pub struct Gem<M: Mmio> {
     regs: GemRegs<M>,
     bti: zx::Bti,
-    ranges: DmaRanges,
     descriptors: Descriptors,
     rx: RxRing,
     /// Receive buffers netdevice gave while the ring was full.
@@ -102,20 +101,19 @@ pub struct Gem<M: Mmio> {
 impl<M: Mmio> Gem<M> {
     /// Sets the controller up for the data path (`macb_init_hw`) and the PHY. `regs` must have
     /// MDIO enabled and the MAC address set.
-    pub async fn new(regs: GemRegs<M>, bti: zx::Bti, ranges: DmaRanges) -> Result<Self, Status> {
+    pub async fn new(regs: GemRegs<M>, bti: zx::Bti) -> Result<Self, Status> {
         let dcfg6 = regs.dcfg6().read();
         if !dcfg6.daw64() {
             // RP1 sees memory above 4 GiB.
             error!("The controller doesn't have 64 bit addressing");
             return Err(Status::NOT_SUPPORTED);
         }
-        let descriptors = Descriptors::new(&bti, &ranges)?;
+        let descriptors = Descriptors::new(&bti)?;
         descriptors.init_tieoff();
         let dcfg1 = regs.dcfg1().read();
         let mut gem = Self {
             regs,
             bti,
-            ranges,
             descriptors,
             rx: RxRing::new(),
             rx_pending: VecDeque::new(),
@@ -403,7 +401,7 @@ impl<M: Mmio> Gem<M> {
             return Err(Status::BUFFER_TOO_SMALL);
         }
         let vmo = self.vmos.get(&region.vmo).ok_or(Status::NOT_FOUND)?;
-        let segments = vmo.segments::<1>(region.offset, RX_BUFFER_SIZE, &self.ranges)?;
+        let segments = vmo.segments::<1>(region.offset, RX_BUFFER_SIZE)?;
         // The controller writes a buffer as one.
         let segment = segments.and_then(|s| s.first().copied()).ok_or(Status::NOT_SUPPORTED)?;
         if segment.device_address % RX_BUFFER_ALIGNMENT != 0 {
@@ -463,9 +461,8 @@ impl<M: Mmio> Gem<M> {
             return Err(Status::INVALID_ARGS);
         }
         let vmo = self.vmos.get(&region.vmo).ok_or(Status::NOT_FOUND)?;
-        let segments = vmo
-            .segments::<MAX_TX_SEGMENTS>(region.offset, length, &self.ranges)?
-            .ok_or(Status::NOT_SUPPORTED)?;
+        let segments =
+            vmo.segments::<MAX_TX_SEGMENTS>(region.offset, length)?.ok_or(Status::NOT_SUPPORTED)?;
         if !self.tx.has_room(segments.len()) {
             return Err(Status::NO_RESOURCES);
         }
