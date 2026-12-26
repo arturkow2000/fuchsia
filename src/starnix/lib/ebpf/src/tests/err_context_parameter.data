@@ -1,0 +1,6 @@
+-- asm
+mov %r1, 42
+call 107
+exit
+-- error
+at PC 1: helper expects program argument 0

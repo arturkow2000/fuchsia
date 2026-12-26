@@ -1,0 +1,11 @@
+# ConstPtrToMap cannot be compared with 0, so `jeq %r1, 0` is rejected directly
+# rather than constant-folded. The invalid taken branch is kept as defense-in-depth.
+-- asm
+lddw %r1, map[0]
+jeq %r1, 0, +2
+mov %r0, 0
+exit
+ldxdw %r0, [%r10-8]
+exit
+-- error
+at PC 2: non permitted comparison

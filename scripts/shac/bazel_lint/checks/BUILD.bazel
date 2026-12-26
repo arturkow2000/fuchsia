@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Staged into the runfiles of the shac tests that execute bazel_lint for real
+# (via //scripts/shac/bazel_lint:files) so `shac test` can execute main.py
+# against the registered check modules.
+filegroup(
+    name = "files",
+    testonly = True,
+    srcs = [
+        "__init__.py",
+        "bazel2gn_comment_utils.py",
+        "test_rules_utils.py",
+        "visibility_utils.py",
+        # Shared GN-only Bazel attribute table read by
+        # migration_no_unused_bazel2gn_metadata.py.
+        "//build/tools/gn2gone:gn_only_bazel_attrs.json",
+        # LINT.IfChange(all_check_files)
+        "bzl_files_have_load_visibility.py",
+        "fx_test_unique_package.py",
+        "load_visibility.py",
+        "migration_bazel2gn_overwrites.py",
+        "migration_no_unused_bazel2gn_metadata.py",
+        "no_colon_slash_labels.py",
+        "no_cpu_specific_host_constraints.py",
+        "no_disallowed_vendor_paths.py",
+        "no_implicit_public_target_visibility.py",
+        "no_local_build_settings.py",
+        "no_main_repo_labels_for_external_repos.py",
+        "no_public_target_visibility.py",
+        "no_root_package_labels.py",
+        "no_sdk_references_in_platform.py",
+        "no_test_suite_rollups.py",
+        "no_test_visibility.py",
+        "no_undiscovered_test_targets.py",
+        "no_unwrapped_upstream_rule_uses.py",
+        "package_default_visibility.py",
+        # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)
+    ],
+    visibility = [
+        "//scripts/shac/bazel_lint:__pkg__",
+    ],
+)
+
+host_py_test(
+    name = "test_rules_utils_test",
+    srcs = [
+        "test_rules_utils.py",
+        "test_rules_utils_test.py",
+    ],
+    imports = ["."],
+    main = "test_rules_utils_test.py",
+    deps = ["//scripts/shac/bazel_lint:framework"],
+)

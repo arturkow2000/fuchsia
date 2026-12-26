@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/memory_pressure_signaler.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+rustc_binary(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    binary_name = "memory_pressure_signaler",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+        "//sdk/fidl/fuchsia.memory.debug:fuchsia.memory.debug_rust",
+        "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/trace/rust:trace-provider",
+        "//src/memory/lib/pressure_signaler",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "memory_pressure_signaler",
+)
+
+fx_component_manifest(
+    name = "memory_pressure_signaler_manifest",
+    component_name = "memory_pressure_signaler",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/memory_pressure_signaler.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":memory_pressure_signaler_manifest",
+    visibility = [
+        "//src/ui/a11y/lib/semantics/tests:__pkg__",
+        "//src/ui/tests:__subpackages__",
+    ],
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "pressure_signaler",
+    package_name = "memory_pressure_signaler",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

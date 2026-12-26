@@ -1,0 +1,126 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "storage_device",
+    srcs = [
+        "src/buffer.rs",
+        "src/buffer_allocator.rs",
+        "src/fake_device.rs",
+        "src/file_backed_device.rs",
+        "src/lib.rs",
+        "src/ranged_device.rs",
+        "src/splittable_buffer.rs",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "src/block_device.rs",
+            "src/pinned_buffer_allocator.rs",
+        ],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    visibility = [
+        "//src/devices/block/drivers:__subpackages__",
+        "//src/firmware/paver:__subpackages__",
+        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/modules/f2fs:__pkg__",
+        "//src/starnix/modules/overlayfs:__pkg__",
+        "//src/storage/crypt/starnix:__pkg__",
+        "//src/storage/f2fs_reader:__subpackages__",
+        "//src/storage/fshost/integration:__pkg__",
+        "//src/storage/fxfs:__subpackages__",
+        "//src/storage/lib:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//src/lib/fuchsia-sync",
+        "//src/storage/lib/block_protocol",
+        "//src/storage/lib/buddy_allocator",
+        "//src/storage/lib/ptr_slice",
+        "//src/storage/lib/units",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:event-listener",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:rand",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+            "//sdk/rust/zx",
+            "//src/lib/fidl/rust/fidl",
+            "//src/lib/fuchsia-runtime",
+            "//src/storage/lib/block_client/rust:block-client",  # @bazel2gn:path_overwrite://src/storage/lib/block_client/rust
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rustc_test(
+    name = "storage_device_test",
+    crate = ":storage_device",
+    # Matches meta/storage_device_test.cml's program.binary in GN.
+    crate_name = "storage_device_lib_test",
+    tags = ["manual"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/lib/driver/fake-bti/rust",
+            "//src/storage/lib/block_client/rust:fake-block-client",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+wrap_host_rust_test(
+    name = "storage_device_host_test",
+    binary_name = "storage_device_test",
+)
+
+fx_packaged_binary(
+    name = "storage_device_test_packaged_bin",
+    testonly = True,
+    binary = ":storage_device_test",
+    binary_name = "storage_device_lib_test",
+)
+
+fx_component_manifest(
+    name = "storage-device-test-manifest",
+    testonly = True,
+    component_name = "storage-device-test",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/storage_device_test.cml",
+)
+
+fx_test_component(
+    name = "storage-device-test",
+    compiled_manifest = ":storage-device-test-manifest",
+    deps = [":storage_device_test_packaged_bin"],
+)
+
+fx_package(
+    name = "storage-device-tests",
+    test_components = [":storage-device-test"],
+)
+
+fx_test(
+    name = "storage-device-tests_test",
+    package = ":storage-device-tests",
+)

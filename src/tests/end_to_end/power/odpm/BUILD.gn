@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("tests") {
+  testonly = true
+  public_deps = [
+    ":odpm_telemetry_test",
+    ":powerstats_and_cpuidle_test",
+  ]
+}
+
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("powerstats_and_cpuidle_test") {
+  tests = [ "//src/tests/end_to_end/power/odpm:powerstats_and_cpuidle_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("odpm_telemetry_test") {
+  tests = [ "//src/tests/end_to_end/power/odpm:odpm_telemetry_test" ]
+  test_kinds = [ "e2e" ]
+}

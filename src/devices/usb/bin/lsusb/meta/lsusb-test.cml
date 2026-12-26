@@ -1,0 +1,24 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//sdk/lib/sys/testing/elf_test_runner.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        binary: "test/lsusb-test",
+    },
+    use: [
+        {
+            protocol: [ "fuchsia.process.Launcher" ],
+        },
+        {
+            // TODO(https://fxbug.dev/324273348): Migrate to fuchsia.hardware.usb.device.Service.
+            directory: "dev-class",
+            rights: [ "r*" ],
+            path: "/dev/class/usb-device",
+            subdir: "usb-device",
+        },
+    ],
+}

@@ -1,0 +1,12 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+# Kept in GN for downstream vendor test targets that reference
+# //src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test directly.
+bazel_test_suite("ffx_log_e2e_test") {
+  tests = [ "//src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test" ]
+  test_kinds = [ "e2e" ]
+}

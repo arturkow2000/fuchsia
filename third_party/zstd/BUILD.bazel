@@ -1,0 +1,214 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# The definitions in BUILD.gn are too complex for bazel2gn (due to custom
+# configs, standalone kernel decompressor, and multiple targets).
+# Keep these files manually synchronized.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange
+ZSTD_COMMON_SOURCES = [
+    "src/lib/common/allocations.h",
+    "src/lib/common/bits.h",
+    "src/lib/common/bitstream.h",
+    "src/lib/common/compiler.h",
+    "src/lib/common/cpu.h",
+    "src/lib/common/debug.c",
+    "src/lib/common/debug.h",
+    "src/lib/common/entropy_common.c",
+    "src/lib/common/error_private.c",
+    "src/lib/common/error_private.h",
+    "src/lib/common/fse.h",
+    "src/lib/common/fse_decompress.c",
+    "src/lib/common/huf.h",
+    "src/lib/common/mem.h",
+    "src/lib/common/pool.c",
+    "src/lib/common/pool.h",
+    "src/lib/common/portability_macros.h",
+    "src/lib/common/threading.c",
+    "src/lib/common/threading.h",
+    "src/lib/common/xxhash.c",
+    "src/lib/common/xxhash.h",
+    "src/lib/common/zstd_common.c",
+    "src/lib/common/zstd_deps.h",
+    "src/lib/common/zstd_internal.h",
+    "src/lib/common/zstd_trace.h",
+    "src/lib/zdict.h",
+    "src/lib/zstd.h",
+    "src/lib/zstd_errors.h",
+]
+
+ZSTD_COMPRESS_SOURCES = [
+    "src/lib/compress/clevels.h",
+    "src/lib/compress/fse_compress.c",
+    "src/lib/compress/hist.c",
+    "src/lib/compress/hist.h",
+    "src/lib/compress/huf_compress.c",
+    "src/lib/compress/zstd_compress.c",
+    "src/lib/compress/zstd_compress_internal.h",
+    "src/lib/compress/zstd_compress_literals.c",
+    "src/lib/compress/zstd_compress_literals.h",
+    "src/lib/compress/zstd_compress_sequences.c",
+    "src/lib/compress/zstd_compress_sequences.h",
+    "src/lib/compress/zstd_compress_superblock.c",
+    "src/lib/compress/zstd_compress_superblock.h",
+    "src/lib/compress/zstd_cwksp.h",
+    "src/lib/compress/zstd_double_fast.c",
+    "src/lib/compress/zstd_double_fast.h",
+    "src/lib/compress/zstd_fast.c",
+    "src/lib/compress/zstd_fast.h",
+    "src/lib/compress/zstd_lazy.c",
+    "src/lib/compress/zstd_lazy.h",
+    "src/lib/compress/zstd_ldm.c",
+    "src/lib/compress/zstd_ldm.h",
+    "src/lib/compress/zstd_ldm_geartab.h",
+    "src/lib/compress/zstd_opt.c",
+    "src/lib/compress/zstd_opt.h",
+    "src/lib/compress/zstd_preSplit.c",
+    "src/lib/compress/zstd_preSplit.h",
+    "src/lib/compress/zstdmt_compress.c",
+    "src/lib/compress/zstdmt_compress.h",
+    "src/lib/dictBuilder/cover.c",
+    "src/lib/dictBuilder/cover.h",
+    "src/lib/dictBuilder/divsufsort.c",
+    "src/lib/dictBuilder/divsufsort.h",
+    "src/lib/dictBuilder/fastcover.c",
+    "src/lib/dictBuilder/zdict.c",
+]
+
+ZSTD_DECOMPRESS_SOURCES = [
+    "src/lib/decompress/huf_decompress.c",
+    "src/lib/decompress/huf_decompress_amd64.S",
+    "src/lib/decompress/zstd_ddict.c",
+    "src/lib/decompress/zstd_ddict.h",
+    "src/lib/decompress/zstd_decompress.c",
+    "src/lib/decompress/zstd_decompress_block.c",
+    "src/lib/decompress/zstd_decompress_block.h",
+    "src/lib/decompress/zstd_decompress_internal.h",
+]
+
+fx_cc_library(
+    name = "zstd",
+    srcs = ZSTD_COMMON_SOURCES + ZSTD_COMPRESS_SOURCES + ZSTD_DECOMPRESS_SOURCES,
+    hdrs = [
+        "include/zstd/zstd.h",
+        "include/zstd/zstd_errors.h",
+        "src/lib/zdict.h",
+        "src/lib/zstd.h",
+        "src/lib/zstd_errors.h",
+    ],
+    build_flags = [
+        "//build/config:Wno-unused-but-set-variable",
+        "//build/config:optimize_speed",
+        "//build/config/profile:no-coverage",
+    ],
+    copts = [
+        # These warning suppressions have no Bazel build_flags targets yet.
+        "-Wno-conversion",
+        "-Wno-bitwise-instead-of-logical",
+        "-Wno-implicit-fallthrough",
+    ],
+    disable_build_flags = ["//build/config:default_optimize"],
+    # Optimize :zstd for speed rather than size on compression/decompression
+    # hot paths. In Bazel, `-mllvm -enable-ml-inliner=release` is injected by
+    # the C++ toolchain `ml_inliner` feature rather than
+    # //build/config:optimize_size (see //build/config/BUILD.bazel), and
+    # build_flags() targets cannot disable toolchain features, so
+    # disable_build_flags and optimize_speed alone do not drop it.
+    # :zstd-decompress-standalone omits this because it intentionally keeps
+    # default_optimize for size (matching BUILD.gn).
+    features = ["-ml_inliner"],
+    includes = [
+        "include",
+    ],
+    # Match BUILD.gn: non-Fuchsia hosts enable ZSTD_MULTITHREAD and need
+    # -lpthread; Fuchsia builds single-threaded (and provides pthreads in libc).
+    linkopts = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["-lpthread"],
+    }),
+    local_defines = [
+        # Namespace bundled xxHash symbols to avoid collisions.
+        "XXH_NAMESPACE=ZSTD_",
+        # Clear upstream visibility attributes so -fvisibility=hidden applies.
+        "ZDICTLIB_VISIBILITY=",
+        "ZSTDERRORLIB_VISIBILITY=",
+        "ZSTDLIB_HIDDEN=",
+        "ZSTDLIB_VISIBILITY=",
+        "ZSTDLIB_VISIBLE=",
+    ] + select({
+        # Match internal.config in BUILD.gn (used by upstream POSIX feature
+        # detection and to disable setpriority() in src/programs/ and
+        # src/contrib/seekable_format/; unused by src/lib/ itself).
+        "@platforms//os:fuchsia": [
+            "PLATFORM_POSIX_VERSION=200112L",
+            "ZSTD_SETPRIORITY_SUPPORT=0",
+        ],
+        # Match internal.config in BUILD.gn: enable POSIX-threads
+        # multi-threaded compression on non-Fuchsia host builds only.
+        "//conditions:default": [
+            "ZSTD_MULTITHREAD",
+        ],
+    }),
+    visibility = ["//visibility:public"],
+)
+
+# LINT.ThenChange(BUILD.gn)
+
+# Standalone decompression-only variant matching static_library("zstd-decompress-standalone")
+# in BUILD.gn (no malloc/free dependency).
+fx_cc_library(
+    name = "zstd-decompress-standalone",
+    srcs = ZSTD_COMMON_SOURCES + ZSTD_DECOMPRESS_SOURCES,
+    hdrs = [
+        "include/zstd/zstd.h",
+        "include/zstd/zstd_errors.h",
+        "src/lib/zdict.h",
+        "src/lib/zstd.h",
+        "src/lib/zstd_errors.h",
+    ],
+    copts = [
+        "-Wno-conversion",
+        "-Wno-unused-but-set-variable",
+        "-Wno-bitwise-instead-of-logical",
+        "-Wno-implicit-fallthrough",
+    ],
+    includes = [
+        "include",
+    ],
+    local_defines = [
+        # Namespace bundled xxHash symbols and clear upstream visibility
+        # attributes so -fvisibility=hidden applies (matching internal.config
+        # in BUILD.gn).
+        "XXH_NAMESPACE=ZSTD_",
+        "ZDICTLIB_VISIBILITY=",
+        "ZSTDERRORLIB_VISIBILITY=",
+        "ZSTDLIB_HIDDEN=",
+        "ZSTDLIB_VISIBILITY=",
+        "ZSTDLIB_VISIBLE=",
+        "HUF_FORCE_DECOMPRESS_X2",
+        "ZSTD_DEPS_MALLOC",
+        "ZSTD_malloc(s)=((void)(s),NULL)",
+        "ZSTD_calloc(n,s)=((void)((n)*(s)),NULL)",
+        "ZSTD_free(p)=(void)(p)",
+        "ZSTD_NO_TRACE",
+    ] + select({
+        # Match internal.config in BUILD.gn (used by upstream POSIX feature
+        # detection and to disable setpriority() in src/programs/ and
+        # src/contrib/seekable_format/; unused by src/lib/ itself).
+        "@platforms//os:fuchsia": [
+            "PLATFORM_POSIX_VERSION=200112L",
+            "ZSTD_SETPRIORITY_SUPPORT=0",
+        ],
+        # Match internal.config in BUILD.gn: enable POSIX-threads
+        # multi-threaded support on non-Fuchsia host builds only.
+        "//conditions:default": [
+            "ZSTD_MULTITHREAD",
+        ],
+    }),
+    visibility = ["//src/lib/zbitl:__subpackages__"],
+)

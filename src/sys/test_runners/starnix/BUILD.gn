@@ -1,0 +1,15 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Bridged from BUILD.bazel for GN callers (//src/sys/test_manager:pkg).
+bazel_fuchsia_package("starnix-test-runners") {
+  visibility = [
+    ":*",
+    "//sdk/ctf/*",
+    "//src/sys/test_manager:*",
+  ]
+  bazel_config = "fuchsia_platform"
+}

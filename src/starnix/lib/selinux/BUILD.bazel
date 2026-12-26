@@ -1,0 +1,110 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "selinux",
+    srcs = [
+        "src/kernel/avc/cache_stats.rs",
+        "src/kernel/avc/concurrent_access_cache.rs",
+        "src/kernel/avc/concurrent_cache.rs",
+        "src/kernel/avc/local_cache.rs",
+        "src/kernel/avc/mod.rs",
+        "src/kernel/index.rs",
+        "src/kernel/mod.rs",
+        "src/kernel/permissions.rs",
+        "src/lib.rs",
+        "src/permission_check.rs",
+        "src/policy/access_vector.rs",
+        "src/policy/bitmap.rs",
+        "src/policy/booleans.rs",
+        "src/policy/classes.rs",
+        "src/policy/common_symbols.rs",
+        "src/policy/compute.rs",
+        "src/policy/constraints.rs",
+        "src/policy/error.rs",
+        "src/policy/filename_transitions.rs",
+        "src/policy/id_type.rs",
+        "src/policy/indexed.rs",
+        "src/policy/initial_sids.rs",
+        "src/policy/metadata.rs",
+        "src/policy/mls.rs",
+        "src/policy/mod.rs",
+        "src/policy/object_contexts.rs",
+        "src/policy/parser.rs",
+        "src/policy/permissions.rs",
+        "src/policy/policy_cap.rs",
+        "src/policy/roles.rs",
+        "src/policy/rules.rs",
+        "src/policy/security_context.rs",
+        "src/policy/tests.rs",
+        "src/policy/traits.rs",
+        "src/policy/types.rs",
+        "src/policy/u24_index.rs",
+        "src/policy/users.rs",
+        "src/security_server.rs",
+        "src/sid_table.rs",
+    ],
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    proc_macro_deps = [
+        "//src/starnix/lib/selinux/src/policy/derive_macros",
+        "//third_party/rust_crates/vendor:strum_macros",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/modules/selinuxfs:__pkg__",
+        "//src/starnix/tests/selinux/bench:__pkg__",
+    ],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-rcu",
+        "//src/lib/fuchsia-rcu-collections",
+        "//src/lib/trace/rust:trace",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
+        "//src/starnix/lib/starnix_uapi",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:crossbeam-utils",
+        "//third_party/rust_crates/vendor:hashbrown",
+        "//third_party/rust_crates/vendor:rapidhash",
+        "//third_party/rust_crates/vendor:strum",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "selinux_lib_test",
+    # Link `libstd` statically so the test-only `#[global_allocator]` guard
+    # intercepts allocations routed through `libstd`/`liballoc` helpers.
+    build_flags = ["//build/config/fuchsia:static_rust_standard_library"],
+    compile_data = [
+        "//src/starnix/lib/selinux/testdata:expectations/emulator",
+        "//src/starnix/lib/selinux/testdata:expectations/selinux_testsuite",
+        "//src/starnix/lib/selinux/testdata:policies/emulator",
+        "//src/starnix/lib/selinux/testdata:policies/selinux_testsuite",
+    ],
+    crate = ":selinux",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia-sync",
+        "//src/starnix/lib/selinux/testdata:selinux_test_policies",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json5",
+    ],
+)
+
+fx_unittest_package(
+    name = "starnix-selinux-unit-tests",
+    unit_tests = [":selinux_lib_test"],
+)

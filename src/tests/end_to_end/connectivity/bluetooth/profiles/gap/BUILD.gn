@@ -1,0 +1,17 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("e2e_gap_test") {
+  testonly = true
+  public_deps = [ ":bluetooth_gap_test_fc" ]
+}
+
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("bluetooth_gap_test_fc") {
+  tests = [ "//src/tests/end_to_end/connectivity/bluetooth/profiles/gap:bluetooth_gap_test_fc" ]
+  test_kinds = [ "e2e" ]
+}

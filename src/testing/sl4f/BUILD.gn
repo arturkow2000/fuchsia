@@ -1,0 +1,13 @@
+# Copyright 2018 The  Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Kept in GN because end-to-end test groups (`//src/sys/pkg/tests/system-tests`,
+# `//src/tests/end_to_end/bundles`, `//src/tests/end_to_end/perf`, and
+# downstream vendor targets) still depend on `//src/testing/sl4f`.
+# TODO(https://fxbug.dev/416247323): Include this in a new on-device affordance support AIB.
+bazel_fuchsia_package("sl4f") {
+  bazel_config = "fuchsia_platform"
+}

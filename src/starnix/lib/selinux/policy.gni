@@ -1,0 +1,184 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/prebuilt/cipd_prebuilt.gni")
+
+_DEFAULT_INITIAL_SIDS =
+    "//src/starnix/lib/selinux/testdata/policy/base/initial_sids"
+_CHECKPOLICY_TARGET = "//build/prebuilt/third_party/checkpolicy"
+_CHECKPOLICY_BIN = "${cipd_prebuilt_root}/prebuilt/third_party/checkpolicy/${host_platform}/bin/checkpolicy"
+
+# Declares a set of SELinux policy fragment sources.
+#
+# Parameters:
+#   sources (optional)
+#     List of .conf policy fragment files.
+#
+#   deps (optional)
+#     Dependencies on other sepolicy_source_set targets.
+#
+template("sepolicy_source_set") {
+  group(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "applicable_licenses",
+                             "deps",
+                             "testonly",
+                             "visibility",
+                           ])
+    metadata = {
+      sepolicy_sources = []
+      if (defined(invoker.sources)) {
+        sepolicy_sources += rebase_path(invoker.sources, root_build_dir)
+      }
+    }
+  }
+}
+
+# Compiles a SELinux policy into a binary policy using prebuilt `checkpolicy`.
+#
+# If `source` is specified, the policy is treated as a standalone policy and
+# compiled directly without fragment merging.
+#
+# If `sources` or `deps` is specified, fragments from `sources` and all
+# transitive `sepolicy_sources` metadata from `deps` are merged together with
+# `initial_sids` into a unified `.conf` file before compilation.
+#
+# Parameters:
+#   source (optional)
+#     Path to a single standalone .conf file. Cannot be used with sources/deps.
+#
+#   sources (optional)
+#     List of .conf fragment files to include.
+#
+#   deps (optional)
+#     List of dependencies, typically sepolicy_source_set targets.
+#
+#   handle_unknown (optional)
+#     "deny" (default), "allow", or "reject".
+#
+#   output_name (optional)
+#     Output binary filename in target_out_dir. Defaults to target_name.
+#
+template("sepolicy_binary") {
+  assert(
+      defined(invoker.source) || defined(invoker.sources) ||
+          defined(invoker.deps),
+      "sepolicy_binary($target_name) must specify 'source', 'sources', or 'deps'")
+  assert(
+      !defined(invoker.source) ||
+          (!defined(invoker.sources) && !defined(invoker.deps)),
+      "sepolicy_binary($target_name) cannot mix 'source' with 'sources' or 'deps'")
+
+  handle_unknown = "deny"
+  if (defined(invoker.handle_unknown)) {
+    handle_unknown = invoker.handle_unknown
+  }
+
+  output_name = target_name
+  if (defined(invoker.output_name)) {
+    output_name = invoker.output_name
+  }
+
+  out_policy = "$target_out_dir/$output_name"
+
+  if (defined(invoker.source)) {
+    action(target_name) {
+      forward_variables_from(invoker,
+                             [
+                               "applicable_licenses",
+                               "testonly",
+                               "visibility",
+                             ])
+      script = "//src/starnix/lib/selinux/scripts/merge_policies.py"
+
+      deps = [ _CHECKPOLICY_TARGET ]
+      inputs = [
+        _CHECKPOLICY_BIN,
+        invoker.source,
+      ]
+      outputs = [ out_policy ]
+
+      args = [
+        "--checkpolicy",
+        rebase_path(_CHECKPOLICY_BIN, root_build_dir),
+        "--source",
+        rebase_path(invoker.source, root_build_dir),
+        "--output",
+        rebase_path(out_policy, root_build_dir),
+        "--handle-unknown",
+        handle_unknown,
+      ]
+    }
+  } else {
+    has_deps = defined(invoker.deps)
+    if (has_deps) {
+      manifest_target = "${target_name}_manifest"
+      manifest_file = "$target_gen_dir/${target_name}.sources.manifest"
+
+      generated_file(manifest_target) {
+        forward_variables_from(invoker,
+                               [
+                                 "applicable_licenses",
+                                 "testonly",
+                               ])
+        deps = invoker.deps
+        data_keys = [ "sepolicy_sources" ]
+        output_conversion = "list lines"
+        outputs = [ manifest_file ]
+      }
+    }
+
+    action(target_name) {
+      forward_variables_from(invoker,
+                             [
+                               "applicable_licenses",
+                               "testonly",
+                               "visibility",
+                             ])
+      script = "//src/starnix/lib/selinux/scripts/merge_policies.py"
+
+      depfile = "$target_gen_dir/$target_name.d"
+
+      deps = [ _CHECKPOLICY_TARGET ]
+      inputs = [
+        _CHECKPOLICY_BIN,
+        _DEFAULT_INITIAL_SIDS,
+      ]
+      if (has_deps) {
+        deps += [ ":$manifest_target" ]
+        inputs += [ manifest_file ]
+      }
+      if (defined(invoker.sources)) {
+        inputs += invoker.sources
+      }
+
+      outputs = [ out_policy ]
+
+      args = [
+        "--checkpolicy",
+        rebase_path(_CHECKPOLICY_BIN, root_build_dir),
+        "--initial-sids",
+        rebase_path(_DEFAULT_INITIAL_SIDS, root_build_dir),
+        "--output",
+        rebase_path(out_policy, root_build_dir),
+        "--handle-unknown",
+        handle_unknown,
+        "--depfile",
+        rebase_path(depfile, root_build_dir),
+      ]
+
+      if (has_deps) {
+        args += [
+          "--fragments-manifest",
+          rebase_path(manifest_file, root_build_dir),
+        ]
+      }
+
+      if (defined(invoker.sources)) {
+        args += [ "--inputs" ] + rebase_path(invoker.sources, root_build_dir)
+      }
+    }
+  }
+}

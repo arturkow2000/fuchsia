@@ -1,0 +1,78 @@
+{
+    "name": "kernel-review-loop-workflow",
+    "description": "Iteratively run gated /kernel-review on HEAD and apply fixes in a persistent coder agent until the full non-short-circuited review completes with READY or only [LOCAL] findings (or max_rounds is reached). Only use when the user invokes /kernel-review-loop-workflow or explicitly requests an iterative/unattended multi-round review-fix-review loop. Do NOT use for one-shot reviews or single-run review-and-fix requests (e.g., \"run kernel-review and fix the issues\"); instead, run /kernel-review (zircon/skills/kernel-review/SKILL.md) once and, when fixes are requested, fix only those findings without re-running /kernel-review.",
+    "entry": "workflow.py",
+    "args": {
+        "type": "object",
+        "properties": {
+            "workspace_root": {
+                "type": "string",
+                "description": "Optional Fuchsia checkout root directory (defaults to current workspace directory)."
+            },
+            "repo": {
+                "type": "string",
+                "default": ".",
+                "description": "Owning Git repository relative to workspace_root ('.' for fuchsia.git, or 'vendor/google')."
+            },
+            "max_rounds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8,
+                "default": 3,
+                "description": "Maximum number of review->fix->review iterations before escalating remaining issues."
+            },
+            "skip_build": {
+                "type": "boolean",
+                "default": false,
+                "description": "Skip Step 2 (Build and Test) during /kernel-review."
+            },
+            "extra_arches": {
+                "type": "array",
+                "items": {
+                    "type": "string"
+                },
+                "default": [],
+                "description": "Additional target architectures to build and test in Step 2 (e.g. ['arm64', 'riscv64'])."
+            },
+            "perf": {
+                "type": "string",
+                "enum": [
+                    "none",
+                    "brief",
+                    "thorough"
+                ],
+                "default": "none",
+                "description": "Step 5 performance and code generation analysis level."
+            },
+            "upstream_effort": {
+                "type": "string",
+                "enum": [
+                    "deep",
+                    "standard"
+                ],
+                "default": "standard",
+                "description": "Step 4a upstream Fuchsia /review effort level."
+            },
+            "chain": {
+                "type": "string",
+                "enum": [
+                    "auto",
+                    "local",
+                    "none"
+                ],
+                "default": "auto",
+                "description": "Step 9 chain-aware comment filter mode: 'auto' (local and Gerrit), 'local' (local only, no Gerrit), or 'none' (disabled). Round 1's chain_index.json is reused on later rounds so amending HEAD mid-stack preserves local descendants."
+            },
+            "coder_type": {
+                "type": "string",
+                "default": "self",
+                "description": "Subagent type for the persistent fixer (e.g. 'self' or 'cpp-to-rust-coder')."
+            },
+            "stop_on_local_only": {
+                "type": "boolean",
+                "default": true,
+                "description": "If true (default), stop once a full non-short-circuited review completes with zero [INVASIVE] findings (READY, or NEEDS_FIXES_FULL with invasive_count == 0). If false, also iterate on [LOCAL] findings until READY or max_rounds."
+            }
+        }
+    }
+}

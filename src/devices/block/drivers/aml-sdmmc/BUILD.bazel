@@ -1,0 +1,16 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:defs.bzl", "fuchsia_prebuilt_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fuchsia_prebuilt_package(
+    name = "aml-sdmmc",
+    archive = "@gn_targets//src/devices/block/drivers/aml-sdmmc:package",
+    drivers = [
+        "meta/aml-sdmmc.cm",
+    ],
+    visibility = ["//visibility:public"],
+)

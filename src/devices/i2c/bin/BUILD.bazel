@@ -1,0 +1,81 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "i2cutil2",
+    srcs = [
+        "args.cc",
+        "args.h",
+        "i2cutil2.cc",
+        "i2cutil2.h",
+        "main.cc",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "i2cutil2_packaged",
+    binary = ":i2cutil2",
+    binary_name = "i2cutil2",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_binary(
+    name = "i2cutil",
+    srcs = ["i2cutil.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/lib/fxl",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "i2cutil_packaged",
+    binary = ":i2cutil",
+    binary_name = "i2cutil",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "i2cutil-test-bin",
+    srcs = [
+        "args.cc",
+        "args.h",
+        "i2cutil2.cc",
+        "i2cutil2.h",
+        "test/i2cutil-test.cc",
+    ],
+    includes = ["."],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fdio",
+        "//src/devices/i2c/testing/fake-i2c",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "i2cutil-test",
+    unit_tests = [":i2cutil-test-bin"],
+)

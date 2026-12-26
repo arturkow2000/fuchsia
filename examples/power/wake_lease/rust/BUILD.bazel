@@ -1,0 +1,117 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "wake_lease_rust",
+    srcs = ["src/wake_lease.rs"],
+    crate_name = "wake_lease",
+    crate_root = "src/wake_lease.rs",
+    edition = "2024",
+    test_deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+    with_unit_tests = True,  # Generates wake_lease_rust_test.
+    deps = [
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+rustc_test(
+    name = "wake_lease_rust_integration_test",
+    srcs = ["src/wake_lease_integration_test.rs"],
+    crate_root = "src/wake_lease_integration_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":wake_lease_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "wake_lease_rust_integration_test_packaged",
+    testonly = True,
+    binary = ":wake_lease_rust_integration_test",
+    binary_name = "wake_lease_rust_integration_test",
+)
+
+fx_component_manifest(
+    name = "wake-lease-rust-integration-test_manifest",
+    testonly = True,
+    component_name = "wake-lease-rust-integration-test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/power/system-activity-governor:meta/no-suspender-for-test-sag.shard",
+        "//src/power/system-activity-governor:meta/no-suspending-token-for-test-sag.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/wake_lease_rust_integration_test.cml",
+)
+
+fx_test_component(
+    name = "wake-lease-rust-integration-test",
+    compiled_manifest = ":wake-lease-rust-integration-test_manifest",
+    deps = [":wake_lease_rust_integration_test_packaged"],
+)
+
+fx_unittest_component(
+    name = "wake-lease-rust-unittest",
+    binary = ":wake_lease_rust_test",
+)
+
+fx_package(
+    name = "tests",
+    package_name = "wake-lease-example-rust-tests",
+    testonly = True,
+    components = [
+        # Other components that we are injecting into integration tests.
+        "//src/power/broker:component",
+        "//src/power/testing/fake-shutdown-shim",
+    ],
+    subpackages = [
+        "//src/power/system-activity-governor:config-no-suspender",
+        "//src/power/system-activity-governor:package",
+    ],
+    test_components = [
+        ":wake-lease-rust-integration-test",
+        ":wake-lease-rust-unittest",
+    ],
+)
+
+fx_test(
+    name = "wake-lease-example-rust-tests",
+    package = ":tests",
+)

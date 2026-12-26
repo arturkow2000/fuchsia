@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Package to be included for developer/eng builds or injected via component
+# explore.
+bazel_fuchsia_package("package") {
+  bazel_config = "fuchsia_platform"
+  package_name = "fake_battery_cli_pkg"
+}
+
+group("tests") {
+  testonly = true
+  public_deps = [ ":package" ]
+}

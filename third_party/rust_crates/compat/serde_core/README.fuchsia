@@ -1,0 +1,12 @@
+Name: serde_core
+URL: https://github.com/serde-rs/serde
+Version: 1.0.230
+Revision: 0233d417233589e5429d6235cacdb93d738d543a
+Security Critical: yes
+
+License: Apache-2.0, MIT
+License File: LICENSE-APACHE
+License File: LICENSE-MIT
+
+Description:
+  Core data model for Serde

@@ -1,0 +1,74 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library fuchsia.testing.adb;
+
+using zx;
+
+const MAX_COMMAND_LENGTH uint32 = 2048;
+
+@discoverable
+open protocol Client {
+    /// Discovers and connects to the USB endpoints.
+    ///
+    /// Returns `ZX_ERR_NOT_FOUND` if no compatible USB endpoints are discovered.
+    flexible Setup() -> () error zx.Status;
+
+    /// Sends a `CNXN` handshake on the USB bus and waits for response.
+    ///
+    /// If the client isn't reading from the device, e.g. after `Setup()` or
+    /// `OpenStreamAndStopReading()`, it starts reading only once the `CNXN` has been sent, so
+    /// anything the device still has queued from an earlier session is still queued when the
+    /// device receives the `CNXN`.
+    ///
+    /// Returns the connection banner from the device's `CNXN` response, formatted as
+    /// `<systemtype>:<serialno>:<banner>` (e.g. `sideload::ro.product.name=...;`).
+    ///
+    /// Must be called after successful `Setup()`.
+    /// Returns `ZX_ERR_BAD_STATE` if USB is not yet connected, `ZX_ERR_IO_DATA_INTEGRITY` if the
+    /// banner is not valid UTF-8, or `ZX_ERR_BUFFER_TOO_SMALL` if the banner exceeds the FIDL
+    /// reply limit.
+    flexible Connect() -> (struct {
+        banner string:MAX;
+    }) error zx.Status;
+
+    /// Executes a shell command and returns the `WRTE` payload output.
+    ///
+    /// Returns `ZX_ERR_IO_DATA_INTEGRITY` if the output is not valid UTF-8 (use `RunService` for
+    /// binary output) or `ZX_ERR_BUFFER_TOO_SMALL` if the output exceeds the FIDL reply limit.
+    flexible ExecuteCommand(struct {
+        command string:MAX_COMMAND_LENGTH;
+    }) -> (struct {
+        output string:MAX;
+    }) error zx.Status;
+
+    /// Opens an ADB stream to `service` (for example `reboot:` or `sync:`), writes `input` to the
+    /// stream, and returns everything the device writes back until it closes the stream. Both
+    /// `input` and `output` are bounded by the 64 KiB FIDL channel message limit.
+    ///
+    /// Returns `ZX_ERR_NOT_SUPPORTED` if the device rejects the stream or
+    /// `ZX_ERR_BUFFER_TOO_SMALL` if the output exceeds the FIDL reply limit.
+    flexible RunService(struct {
+        service string:MAX_COMMAND_LENGTH;
+        input vector<uint8>:MAX;
+    }) -> (struct {
+        output vector<uint8>:MAX;
+    }) error zx.Status;
+
+    /// Opens a stream to `service` and stops reading from the device as soon as the device starts
+    /// writing to it, the way a host adb server that is killed during a command leaves the device.
+    ///
+    /// Returns once the client has read the header of the device's first `WRTE` on the stream.
+    /// The client drops anything else in the transfer that contained the header, and then reads
+    /// and acknowledges nothing, so whatever the device hasn't sent yet stays queued on it. With a
+    /// device that writes a packet's header and payload separately, as adbd does, that includes
+    /// the `WRTE`'s payload. Until `Connect()` starts a new session, `ExecuteCommand()`,
+    /// `RunService()` and `OpenStreamAndStopReading()` return `ZX_ERR_BAD_STATE`.
+    ///
+    /// Returns `ZX_ERR_NOT_SUPPORTED` if the device rejects the stream, or `ZX_ERR_PEER_CLOSED` if
+    /// the device closes the stream without writing to it.
+    flexible OpenStreamAndStopReading(struct {
+        service string:MAX_COMMAND_LENGTH;
+    }) -> () error zx.Status;
+};

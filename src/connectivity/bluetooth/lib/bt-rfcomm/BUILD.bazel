@@ -1,0 +1,98 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "bt-rfcomm",
+    srcs = [
+        "src/diagnostics.rs",
+        "src/dlci.rs",
+        "src/error.rs",
+        "src/frame/command_response.rs",
+        "src/frame/error.rs",
+        "src/frame/fcs.rs",
+        "src/frame/field.rs",
+        "src/frame/mod.rs",
+        "src/frame/mux_commands/dlc_parameter_negotiation.rs",
+        "src/frame/mux_commands/flow_control.rs",
+        "src/frame/mux_commands/mod.rs",
+        "src/frame/mux_commands/modem_status.rs",
+        "src/frame/mux_commands/non_supported.rs",
+        "src/frame/mux_commands/remote_line_status.rs",
+        "src/frame/mux_commands/remote_port_negotiation.rs",
+        "src/frame/mux_commands/test_command.rs",
+        "src/fuchsia_inspect.rs",
+        "src/inspect.rs",
+        "src/lib.rs",
+        "src/profile.rs",
+        "src/server.rs",
+        "src/session/channel.rs",
+        "src/session/mod.rs",
+        "src/session/multiplexer.rs",
+        "src/test_util.rs",
+        "src/types.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    visibility = [
+        "//src/connectivity/bluetooth:__subpackages__",
+        "//src/testing/sl4f:__pkg__",
+    ],
+    deps = [
+        "//src/connectivity/bluetooth/lib/bt-channel",
+        "//src/connectivity/bluetooth/lib/detachable-map",
+        "//src/connectivity/bluetooth/lib/packet-encoding",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:bt-common",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:thiserror",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
+            "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+            "//src/lib/diagnostics/inspect/derive",
+            "//src/lib/diagnostics/inspect/rust",
+            "//src/lib/fuchsia-async",
+            "//src/lib/windowed-stats",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rustc_test(
+    name = "bt-rfcomm_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":bt-rfcomm",
+    deps = [
+        "//src/connectivity/bluetooth/lib/bt-channel:bt-channel-test-utils",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:futures-test",
+        "//third_party/rust_crates/vendor:test-case",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/rust/zx",
+            "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+            "//src/lib/fuchsia",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+wrap_host_rust_test(
+    name = "bt-rfcomm_host_test",
+    binary_name = "bt-rfcomm_test",
+)
+
+fx_unittest_package(
+    name = "bt-rfcomm-lib-tests",
+    unit_tests = [":bt-rfcomm_test"],
+)

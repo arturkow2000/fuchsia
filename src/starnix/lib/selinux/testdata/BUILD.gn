@@ -1,0 +1,423 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/rustc_embed_files.gni")
+import("//src/starnix/lib/selinux/policy.gni")
+
+# LINT.IfChange
+# --- Base Policy Source Sets ---
+
+sepolicy_source_set("kernel_classes") {
+  testonly = true
+  sources = [
+    "policy/base/kernel_classes.conf",
+    "policy/base/kernel_permissions.conf",
+  ]
+}
+
+sepolicy_source_set("mls") {
+  testonly = true
+  sources = [ "policy/base/mls.conf" ]
+}
+
+sepolicy_source_set("minimal_base_policy") {
+  testonly = true
+  deps = [
+    ":kernel_classes",
+    ":mls",
+  ]
+  sources = [ "policy/base/minimal_base.conf" ]
+}
+
+sepolicy_source_set("base_policy") {
+  testonly = true
+  deps = [ ":minimal_base_policy" ]
+  sources = [ "policy/base/filesystems.conf" ]
+}
+
+# --- Composite Policies ---
+
+template("unittest_policy") {
+  sepolicy_binary(target_name) {
+    testonly = true
+    deps = [ ":base_policy" ]
+    sources = invoker.sources
+  }
+}
+
+unittest_policy("conditional_policy") {
+  sources = [ "policies/conditional_policy.conf" ]
+}
+
+unittest_policy("devpts_bad_ptmx_policy") {
+  sources = [ "policies/devpts_bad_ptmx_policy.conf" ]
+}
+
+unittest_policy("genfscon_policy") {
+  sources = [ "policies/genfscon_policy.conf" ]
+}
+
+unittest_policy("genfscon_wildcard_policy") {
+  sources = [ "policies/genfscon_wildcard_policy.conf" ]
+}
+
+unittest_policy("minimal_policy") {
+  sources = [ "policies/minimal_policy.conf" ]
+}
+
+unittest_policy("with_additional_domain_policy") {
+  sources = [
+    "policies/minimal_policy.conf",
+    "policies/with_additional_domain_policy.conf",
+    "policies/with_unlabeled_access_domain_policy.conf",
+  ]
+}
+
+unittest_policy("with_unlabeled_access_domain_policy") {
+  sources = [
+    "policies/minimal_policy.conf",
+    "policies/with_unlabeled_access_domain_policy.conf",
+  ]
+}
+
+unittest_policy("allow_fork_policy") {
+  sources = [
+    "policies/allow_fork_policy.conf",
+    "policies/minimal_policy.conf",
+  ]
+}
+
+unittest_policy("bounded_transition_policy") {
+  sources = [ "policies/bounded_transition_policy.conf" ]
+}
+
+unittest_policy("class_defaults_policy") {
+  sources = [ "policies/class_defaults_policy.conf" ]
+}
+
+unittest_policy("range_transition_policy") {
+  sources = [ "policies/range_transition_policy.conf" ]
+}
+
+unittest_policy("role_transition_not_allowed_policy") {
+  sources = [ "policies/role_transition_not_allowed_policy.conf" ]
+}
+
+unittest_policy("role_transition_policy") {
+  sources = [ "policies/role_transition_policy.conf" ]
+}
+
+unittest_policy("type_transition_policy") {
+  sources = [ "policies/type_transition_policy.conf" ]
+}
+
+# --- Handle Unknown Variants ---
+
+foreach(mode,
+        [
+          "allow",
+          "deny",
+          "reject",
+        ]) {
+  sepolicy_binary("handle_unknown_policy-$mode") {
+    testonly = true
+    output_name = "handle_unknown_policy-$mode"
+    handle_unknown = mode
+    sources = [ "policies/handle_unknown_policy.conf" ]
+  }
+}
+
+# --- Standalone / Legacy Micro Policies (Single .conf file) ---
+
+micro_policies = [
+  "allow_a_attr_b_attr_class0_perm0_policy",
+  "allow_a_t_a1_attr_class0_perm0_a2_attr_class0_perm1_policy",
+  "allow_a_t_b_attr_class0_perm0_policy",
+  "allow_a_t_b_t_class0_perm0_policy",
+  "allow_with_constraints_policy",
+  "allowxperm_policy",
+  "constraints_policy",
+  "file_no_defaults_policy",
+  "file_range_source_high_policy",
+  "file_range_source_low_high_policy",
+  "file_range_source_low_policy",
+  "file_range_target_high_policy",
+  "file_range_target_low_high_policy",
+  "file_range_target_low_policy",
+  "file_source_defaults_policy",
+  "file_target_defaults_policy",
+  "hooks_tests_policy",
+  "multiple_levels_and_categories_policy",
+  "no_allow_a_attr_b_attr_class0_perm0_policy",
+  "no_allow_a_t_b_attr_class0_perm0_policy",
+  "no_allow_a_t_b_t_class0_perm0_policy",
+  "security_context_tests_policy",
+  "security_server_tests_policy",
+]
+
+foreach(name, micro_policies) {
+  sepolicy_binary("micro_$name") {
+    testonly = true
+    source = "micro_policies/$name.conf"
+    output_name = name
+  }
+}
+
+group("test_policies") {
+  testonly = true
+  deps = [
+    ":allow_fork_policy",
+    ":bounded_transition_policy",
+    ":class_defaults_policy",
+    ":conditional_policy",
+    ":devpts_bad_ptmx_policy",
+    ":genfscon_policy",
+    ":genfscon_wildcard_policy",
+    ":handle_unknown_policy-allow",
+    ":handle_unknown_policy-deny",
+    ":handle_unknown_policy-reject",
+    ":minimal_policy",
+    ":range_transition_policy",
+    ":role_transition_not_allowed_policy",
+    ":role_transition_policy",
+    ":type_transition_policy",
+    ":with_additional_domain_policy",
+    ":with_unlabeled_access_domain_policy",
+  ]
+  foreach(name, micro_policies) {
+    deps += [ ":micro_$name" ]
+  }
+}
+
+rustc_embed_files("selinux_test_policies") {
+  testonly = true
+  edition = "2024"
+  visibility = [
+    "//src/starnix/kernel/core:*",
+    "//src/starnix/kernel/dma_heap:*",
+    "//src/starnix/lib/selinux:*",
+    "//src/starnix/modules/binderfs:*",
+    "//src/starnix/modules/devpts:*",
+  ]
+
+  _policy_out_dir =
+      get_label_info(":test_policies($default_toolchain)", "target_out_dir")
+
+  # TODO(https://fxbug.dev/597839619): Embed `expectations/{emulator,selinux_testsuite}`
+  # and `policies/{aosp_sepolicy,emulator,selinux_testsuite}` here once Bazel's
+  # `rustc_embed_files()` handles same-package source files.
+  files = [
+    {
+      constant_name = "ALLOW_FORK_POLICY"
+      source = "${_policy_out_dir}/allow_fork_policy"
+      deps = [ ":allow_fork_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "BOUNDED_TRANSITION_POLICY"
+      source = "${_policy_out_dir}/bounded_transition_policy"
+      deps = [ ":bounded_transition_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "CLASS_DEFAULTS_POLICY"
+      source = "${_policy_out_dir}/class_defaults_policy"
+      deps = [ ":class_defaults_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "CONDITIONAL_POLICY"
+      source = "${_policy_out_dir}/conditional_policy"
+      deps = [ ":conditional_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "DEVPTS_BAD_PTMX_POLICY"
+      source = "${_policy_out_dir}/devpts_bad_ptmx_policy"
+      deps = [ ":devpts_bad_ptmx_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "GENFSCON_POLICY"
+      source = "${_policy_out_dir}/genfscon_policy"
+      deps = [ ":genfscon_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "GENFSCON_WILDCARD_POLICY"
+      source = "${_policy_out_dir}/genfscon_wildcard_policy"
+      deps = [ ":genfscon_wildcard_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "HANDLE_UNKNOWN_POLICY_ALLOW"
+      source = "${_policy_out_dir}/handle_unknown_policy-allow"
+      deps = [ ":handle_unknown_policy-allow($default_toolchain)" ]
+    },
+    {
+      constant_name = "HANDLE_UNKNOWN_POLICY_DENY"
+      source = "${_policy_out_dir}/handle_unknown_policy-deny"
+      deps = [ ":handle_unknown_policy-deny($default_toolchain)" ]
+    },
+    {
+      constant_name = "HANDLE_UNKNOWN_POLICY_REJECT"
+      source = "${_policy_out_dir}/handle_unknown_policy-reject"
+      deps = [ ":handle_unknown_policy-reject($default_toolchain)" ]
+    },
+    {
+      constant_name = "MINIMAL_POLICY"
+      source = "${_policy_out_dir}/minimal_policy"
+      deps = [ ":minimal_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "RANGE_TRANSITION_POLICY"
+      source = "${_policy_out_dir}/range_transition_policy"
+      deps = [ ":range_transition_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "ROLE_TRANSITION_NOT_ALLOWED_POLICY"
+      source = "${_policy_out_dir}/role_transition_not_allowed_policy"
+      deps = [ ":role_transition_not_allowed_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "ROLE_TRANSITION_POLICY"
+      source = "${_policy_out_dir}/role_transition_policy"
+      deps = [ ":role_transition_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "TYPE_TRANSITION_POLICY"
+      source = "${_policy_out_dir}/type_transition_policy"
+      deps = [ ":type_transition_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "WITH_ADDITIONAL_DOMAIN_POLICY"
+      source = "${_policy_out_dir}/with_additional_domain_policy"
+      deps = [ ":with_additional_domain_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "WITH_UNLABELED_ACCESS_DOMAIN_POLICY"
+      source = "${_policy_out_dir}/with_unlabeled_access_domain_policy"
+      deps = [ ":with_unlabeled_access_domain_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "ALLOW_A_ATTR_B_ATTR_CLASS0_PERM0_POLICY"
+      source = "${_policy_out_dir}/allow_a_attr_b_attr_class0_perm0_policy"
+      deps = [
+        ":micro_allow_a_attr_b_attr_class0_perm0_policy($default_toolchain)",
+      ]
+    },
+    {
+      constant_name =
+          "ALLOW_A_T_A1_ATTR_CLASS0_PERM0_A2_ATTR_CLASS0_PERM1_POLICY"
+      source = "${_policy_out_dir}/allow_a_t_a1_attr_class0_perm0_a2_attr_class0_perm1_policy"
+      deps = [ ":micro_allow_a_t_a1_attr_class0_perm0_a2_attr_class0_perm1_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY"
+      source = "${_policy_out_dir}/allow_a_t_b_attr_class0_perm0_policy"
+      deps =
+          [ ":micro_allow_a_t_b_attr_class0_perm0_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "ALLOW_A_T_B_T_CLASS0_PERM0_POLICY"
+      source = "${_policy_out_dir}/allow_a_t_b_t_class0_perm0_policy"
+      deps = [ ":micro_allow_a_t_b_t_class0_perm0_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "ALLOW_WITH_CONSTRAINTS_POLICY"
+      source = "${_policy_out_dir}/allow_with_constraints_policy"
+      deps = [ ":micro_allow_with_constraints_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "ALLOWXPERM_POLICY"
+      source = "${_policy_out_dir}/allowxperm_policy"
+      deps = [ ":micro_allowxperm_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "CONSTRAINTS_POLICY"
+      source = "${_policy_out_dir}/constraints_policy"
+      deps = [ ":micro_constraints_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "FILE_NO_DEFAULTS_POLICY"
+      source = "${_policy_out_dir}/file_no_defaults_policy"
+      deps = [ ":micro_file_no_defaults_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "FILE_RANGE_SOURCE_HIGH_POLICY"
+      source = "${_policy_out_dir}/file_range_source_high_policy"
+      deps = [ ":micro_file_range_source_high_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "FILE_RANGE_SOURCE_LOW_HIGH_POLICY"
+      source = "${_policy_out_dir}/file_range_source_low_high_policy"
+      deps = [ ":micro_file_range_source_low_high_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "FILE_RANGE_SOURCE_LOW_POLICY"
+      source = "${_policy_out_dir}/file_range_source_low_policy"
+      deps = [ ":micro_file_range_source_low_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "FILE_RANGE_TARGET_HIGH_POLICY"
+      source = "${_policy_out_dir}/file_range_target_high_policy"
+      deps = [ ":micro_file_range_target_high_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "FILE_RANGE_TARGET_LOW_HIGH_POLICY"
+      source = "${_policy_out_dir}/file_range_target_low_high_policy"
+      deps = [ ":micro_file_range_target_low_high_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "FILE_RANGE_TARGET_LOW_POLICY"
+      source = "${_policy_out_dir}/file_range_target_low_policy"
+      deps = [ ":micro_file_range_target_low_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "FILE_SOURCE_DEFAULTS_POLICY"
+      source = "${_policy_out_dir}/file_source_defaults_policy"
+      deps = [ ":micro_file_source_defaults_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "FILE_TARGET_DEFAULTS_POLICY"
+      source = "${_policy_out_dir}/file_target_defaults_policy"
+      deps = [ ":micro_file_target_defaults_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "HOOKS_TESTS_POLICY"
+      source = "${_policy_out_dir}/hooks_tests_policy"
+      deps = [ ":micro_hooks_tests_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "MULTIPLE_LEVELS_AND_CATEGORIES_POLICY"
+      source = "${_policy_out_dir}/multiple_levels_and_categories_policy"
+      deps =
+          [ ":micro_multiple_levels_and_categories_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "NO_ALLOW_A_ATTR_B_ATTR_CLASS0_PERM0_POLICY"
+      source = "${_policy_out_dir}/no_allow_a_attr_b_attr_class0_perm0_policy"
+      deps = [
+        ":micro_no_allow_a_attr_b_attr_class0_perm0_policy($default_toolchain)",
+      ]
+    },
+    {
+      constant_name = "NO_ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY"
+      source = "${_policy_out_dir}/no_allow_a_t_b_attr_class0_perm0_policy"
+      deps = [
+        ":micro_no_allow_a_t_b_attr_class0_perm0_policy($default_toolchain)",
+      ]
+    },
+    {
+      constant_name = "NO_ALLOW_A_T_B_T_CLASS0_PERM0_POLICY"
+      source = "${_policy_out_dir}/no_allow_a_t_b_t_class0_perm0_policy"
+      deps =
+          [ ":micro_no_allow_a_t_b_t_class0_perm0_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "SECURITY_CONTEXT_TESTS_POLICY"
+      source = "${_policy_out_dir}/security_context_tests_policy"
+      deps = [ ":micro_security_context_tests_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "SECURITY_SERVER_TESTS_POLICY"
+      source = "${_policy_out_dir}/security_server_tests_policy"
+      deps = [ ":micro_security_server_tests_policy($default_toolchain)" ]
+    },
+  ]
+}
+# LINT.ThenChange(BUILD.bazel)

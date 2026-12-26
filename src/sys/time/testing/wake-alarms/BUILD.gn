@@ -1,0 +1,18 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+group("tests") {
+  testonly = true
+  public_deps = []
+}
+
+# The resulting package URL will be:
+#     fuchsia-pkg://fuchsia.com/wake-alarms#meta/default.cm
+bazel_fuchsia_package("pkg") {
+  bazel_config = "fuchsia_platform"
+  package_name = "wake-alarms"
+  testonly = true
+}

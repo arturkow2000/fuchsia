@@ -1,0 +1,19 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# TODO(https://fxbug.dev/570694755): Migrate group targets once //examples/components is migrated.
+group("storage") {
+  testonly = true
+  deps = [ ":package" ]
+}
+
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("package") {
+  bazel_config = "fuchsia_platform"
+  package_name = "storage_example"
+}

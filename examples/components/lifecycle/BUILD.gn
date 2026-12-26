@@ -1,0 +1,27 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+group("lifecycle") {
+  testonly = true
+  deps = [
+    ":lifecycle-example-cpp",
+    ":lifecycle-example-rust",
+    "cpp",
+    "rust",
+  ]
+}
+
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("lifecycle-example-cpp") {
+  testonly = true
+  bazel_config = "fuchsia_platform"
+}
+
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("lifecycle-example-rust") {
+  testonly = true
+  bazel_config = "fuchsia_platform"
+}

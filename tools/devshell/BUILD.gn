@@ -1,0 +1,65 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+if (!is_host) {
+  group("fx") {
+    deps = []
+  }
+} else {
+  # Host tools required by fx commands.
+  #
+  # Generally, an fx command that depends on a host tool should compile that
+  # tool on-the-fly. However, this incurs a significant slowdown due to the
+  # latency of starting up ninja. Therefore, host tools called by commonly-used
+  # and latency-sensitive fx commands may be included here so they're latently
+  # available and get automatically rebuilt by every `fx build`.
+  group("fx") {
+    deps = [
+      "//src/developer/ffx:ffx_tool",
+      "//tools/net/device-finder:host",
+      "//tools/symbolizer",
+
+      # For `fx format-code`.
+      "//build/tools/formatjson5",
+      "//tools/cmc",
+      "//tools/fidl/fidlc:fidl-format",
+      "//tools/fidl/gidl-format",
+
+      # For `fx klog`.
+      "//tools/loglistener:host",
+
+      # For `fx lint`.
+      "//tools/fidl/fidlc:fidl-lint",
+      "//tools/staticanalysis/clippy-reporter",
+
+      # For `fx pretty_serial`.
+      "//tools/pretty_serial",
+
+      # For 'fx create'.
+      "//tools/create",
+
+      # For `fx bindc`.
+      "//tools/bindc:host",
+
+      # For `fx test`.
+      "//scripts/fxtest/python:install($host_toolchain)",
+
+      # For Python devshell tools
+      "//tools/devshell/python:install($host_toolchain)",
+
+      # For `fx disable_ctf_tests`
+      "//scripts/disable_ctf_tests",
+
+      # For `fx debug`.
+      "//scripts/debug:install",
+    ]
+  }
+}
+
+# Tests need to be in the default toolchain, because build_api_module only
+# collects metadata (into tests.json) from the default toolchain.
+group("tests") {
+  testonly = true
+  deps = [ "//tools/devshell/python:tests($host_toolchain)" ]
+}

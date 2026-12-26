@@ -1,0 +1,13 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+group("tests") {
+  testonly = true
+  public_deps = [
+    "intl_property_provider_impl:tests",
+    "lookup:tests",
+    "time_zone_info:tests",
+    "unicode_utils:tests",
+  ]
+}

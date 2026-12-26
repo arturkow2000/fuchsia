@@ -1,0 +1,12 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Kept in GN because `//src/connectivity/lowpan/drivers:tests` still depends on
+# `:lowpan-dummy-driver` in GN.
+bazel_fuchsia_package("lowpan-dummy-driver") {
+  bazel_config = "fuchsia_platform"
+  package_name = "lowpan-dummy-driver"
+}

@@ -1,0 +1,211 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""BUILD.bazel for @cobalt external repository."""
+
+load("@@//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+_REGISTRY_PROTO_NAMES = [
+    "cobalt_registry",
+    "metric_definition",
+    "project",
+    "report_definition",
+    "window_size",
+]
+
+_REGISTRY_PROTO_SRCS = [
+    "src/registry/%s.proto" % name
+    for name in _REGISTRY_PROTO_NAMES
+]
+
+_REGISTRY_PB_CC_OUTS = [
+    "src/registry/%s.pb.cc" % name
+    for name in _REGISTRY_PROTO_NAMES
+]
+
+_REGISTRY_PB_H_OUTS = [
+    "src/registry/%s.pb.h" % name
+    for name in _REGISTRY_PROTO_NAMES
+] + [
+    "third_party/cobalt/src/registry/%s.pb.h" % name
+    for name in _REGISTRY_PROTO_NAMES
+]
+
+genrule(
+    name = "cobalt_registry_proto_gen",
+    srcs = _REGISTRY_PROTO_SRCS,
+    outs = _REGISTRY_PB_CC_OUTS + _REGISTRY_PB_H_OUTS,
+    cmd = """
+        PROTO_ROOT=$$(dirname $$(dirname $$(dirname $(location src/registry/window_size.proto))))
+        $(execpath @com_google_protobuf//:protoc) \\
+            --proto_path="$$PROTO_ROOT" \\
+            --cpp_out=lite:$(RULEDIR) \\
+            $(SRCS)
+        mkdir -p $(RULEDIR)/third_party/cobalt/src/registry
+        cp $(RULEDIR)/src/registry/*.pb.h $(RULEDIR)/third_party/cobalt/src/registry/
+    """,
+    tools = ["@com_google_protobuf//:protoc"],
+)
+
+fx_cc_library(
+    name = "cobalt_registry_proto",
+    srcs = _REGISTRY_PB_CC_OUTS,
+    hdrs = _REGISTRY_PB_H_OUTS,
+    copts = ["-Wno-deprecated-declarations"],
+    defines = [
+        "PROTO_LITE",
+        "TQ_COBALT_USE_TINK",
+    ],
+    includes = ["."],
+    visibility = ["@//:__subpackages__"],
+    deps = ["@com_google_protobuf//:protobuf_lite"],
+)
+
+fx_cc_library(
+    name = "logging",
+    hdrs = [
+        "src/logging.h",
+    ],
+    includes = ["."],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "@@//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_cc_library(
+    name = "buckets_config",
+    srcs = [
+        "src/lib/client/cpp/buckets_config.cc",
+    ],
+    hdrs = [
+        "src/lib/client/cpp/buckets_config.h",
+        "third_party/cobalt/src/lib/client/cpp/buckets_config.h",
+    ],
+    copts = ["-Wno-deprecated-declarations"],
+    defines = [
+        "PROTO_LITE",
+        "TQ_COBALT_USE_TINK",
+    ],
+    includes = ["."],
+    visibility = ["@//:__subpackages__"],
+    deps = [
+        ":cobalt_registry_proto",
+        ":logging",
+    ],
+)
+
+fx_cc_library(
+    name = "status",
+    srcs = [
+        "src/public/lib/status.cc",
+        "src/public/lib/status_codes.cc",
+    ],
+    hdrs = [
+        "src/public/lib/status.h",
+        "src/public/lib/status_codes.h",
+        "third_party/cobalt/src/public/lib/status.h",
+        "third_party/cobalt/src/public/lib/status_codes.h",
+    ],
+    copts = [
+        "-Wno-deprecated-declarations",
+        "-Wno-deprecated-pragma",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "statusor",
+    srcs = [
+        "src/public/lib/statusor/status_macros.cc",
+        "src/public/lib/statusor/statusor.cc",
+    ],
+    hdrs = [
+        "src/public/lib/statusor/status_macros.h",
+        "src/public/lib/statusor/statusor.h",
+        "src/public/lib/statusor/statusor_internals.h",
+        "third_party/cobalt/src/public/lib/statusor/status_macros.h",
+        "third_party/cobalt/src/public/lib/statusor/statusor.h",
+        "third_party/cobalt/src/public/lib/statusor/statusor_internals.h",
+    ],
+    copts = ["-Wno-deprecated-declarations"],
+    implementation_deps = [
+        "@@//third_party/glog",
+        "@abseil-cpp//absl/strings",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+    deps = [
+        ":status",
+    ],
+)
+
+fx_cc_library(
+    name = "http_client",
+    hdrs = [
+        "src/public/lib/http_client.h",
+        "third_party/cobalt/src/public/lib/http_client.h",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+    deps = [
+        ":status",
+        ":statusor",
+    ],
+)
+
+fx_cc_library(
+    name = "compat_clock",
+    hdrs = [
+        "src/public/lib/compat/clock.h",
+    ],
+    includes = ["."],
+    deps = [
+        ":logging",
+    ],
+)
+
+fx_cc_library(
+    name = "clock_interfaces",
+    hdrs = [
+        "src/public/lib/clock_interfaces.h",
+        "third_party/cobalt/src/public/lib/clock_interfaces.h",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+    deps = [
+        ":compat_clock",
+        ":statusor",
+    ],
+)
+
+fx_cc_library(
+    name = "report_spec",
+    hdrs = [
+        "src/public/lib/report_spec.h",
+        "third_party/cobalt/src/public/lib/report_spec.h",
+    ],
+    includes = ["."],
+    visibility = ["@//src/cobalt:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "datetime_util",
+    srcs = [
+        "src/lib/util/datetime_util.cc",
+    ],
+    hdrs = [
+        "src/lib/util/datetime_util.h",
+        "third_party/cobalt/src/lib/util/datetime_util.h",
+    ],
+    copts = ["-Wno-deprecated-declarations"],
+    includes = ["."],
+    visibility = ["@//src/cobalt/bin/testapp:__pkg__"],
+    deps = [
+        ":clock_interfaces",
+        ":cobalt_registry_proto",
+        ":statusor",
+    ],
+)

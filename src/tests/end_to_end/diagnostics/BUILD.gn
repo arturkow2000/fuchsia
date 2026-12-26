@@ -1,0 +1,14 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+assert(is_host, "E2E tests are host only")
+
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("diagnostics_test") {
+  tests = [ "//src/tests/end_to_end/diagnostics:diagnostics_test" ]
+  test_kinds = [ "e2e" ]
+}

@@ -1,0 +1,26 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "tee-test",
+    srcs = ["tee-test.c"],
+    build_flags = ["//build/config/lto:no-fat-lto-objects-linking"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/security/lib/tee/tee-client-api",
+        "//src/zircon/lib/zircon",
+    ],
+)
+
+fx_packaged_binary(
+    name = "tee-test_packaged",
+    binary = ":tee-test",
+    binary_name = "tee-test",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

@@ -1,0 +1,305 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/packages:fx_bootfs_files_package.bzl",
+    "fx_bootfs_files_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Includes unguarded Zircon headers (<zircon/types.h>) with no Fuchsia-only
+# library deps from which Bazel would infer platform compatibility.
+fx_cc_library(
+    name = "object-utils",
+    srcs = ["object-utils.cc"],
+    hdrs = ["object-utils.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    alwayslink = True,
+)
+
+# Includes unguarded Zircon syscall headers (<zircon/syscalls.h>) with no
+# Fuchsia-only library deps from which Bazel would infer platform compatibility.
+fx_cc_library(
+    name = "vmo-utils",
+    srcs = ["vmo-utils.c"],
+    hdrs = ["vmo-utils.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ps_internal",
+    srcs = ["ps_internal.c"],
+    hdrs = ["ps_internal.h"],
+    implementation_deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/task-utils",
+    ],
+    visibility = ["//zircon/system/utest/psutils:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "handles_internal",
+    srcs = ["handles-internal.cc"],
+    hdrs = ["handles-internal.h"],
+    implementation_deps = [
+        ":object-utils",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/task-utils",
+    ],
+    visibility = ["//zircon/system/utest/psutils:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "ps",
+    srcs = ["ps.c"],
+    deps = [
+        ":ps_internal",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/task-utils",
+    ],
+)
+
+fx_cc_binary(
+    name = "top",
+    srcs = ["top.c"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/lib/listnode",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/task-utils",
+    ],
+)
+
+fx_cc_binary(
+    name = "kill",
+    srcs = ["kill.c"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/task-utils",
+    ],
+)
+
+fx_cc_binary(
+    name = "killall",
+    srcs = ["killall.c"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/task-utils",
+    ],
+)
+
+fx_cc_binary(
+    name = "vmaps",
+    srcs = ["vmaps.c"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/task-utils",
+    ],
+)
+
+fx_cc_binary(
+    name = "vmos",
+    srcs = ["vmos.cc"],
+    deps = [
+        ":vmo-utils",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/task-utils",
+    ],
+)
+
+fx_cc_library(
+    name = "resources",
+    srcs = ["resources.cc"],
+    hdrs = ["resources.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "memgraph_internal",
+    srcs = ["memgraph_internal.cc"],
+    hdrs = ["memgraph_internal.h"],
+    implementation_deps = [
+        ":object-utils",
+        ":vmo-utils",
+        "//sdk/lib/fdio",
+    ],
+    visibility = ["//zircon/system/utest/psutils:__pkg__"],
+    deps = [
+        "//zircon/system/ulib/task-utils",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "memgraph",
+    srcs = [
+        "memgraph.cc",
+        ":gen-memgraph-schema",
+    ],
+    includes = ["."],
+    deps = [
+        ":memgraph_internal",
+        ":resources",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/task-utils",
+    ],
+)
+
+# Generate an include file that contains the schema JSON.
+genrule(
+    name = "gen-memgraph-schema",
+    srcs = ["memgraph-schema.json"],
+    outs = ["memgraph-schema.h"],
+    cmd = "$(execpath :gen-memgraph-schema-header.sh) $@ $<",
+    tools = [":gen-memgraph-schema-header.sh"],
+)
+
+fx_cc_binary(
+    name = "kstats",
+    srcs = ["kstats.c"],
+    deps = [
+        ":resources",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/pretty",
+    ],
+)
+
+fx_cc_binary(
+    name = "threads",
+    srcs = ["threads.cc"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspector",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/task-utils",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_binary(
+    name = "signal",
+    srcs = ["signal.c"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/task-utils",
+    ],
+)
+
+fx_cc_binary(
+    name = "handles",
+    srcs = ["handles.cc"],
+    deps = [
+        ":handles_internal",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/task-utils",
+    ],
+)
+
+fx_packaged_binary(
+    name = "handles_packaged",
+    binary = ":handles",
+    binary_name = "handles",
+)
+
+fx_packaged_binary(
+    name = "kill_packaged",
+    binary = ":kill",
+    binary_name = "kill",
+)
+
+fx_packaged_binary(
+    name = "killall_packaged",
+    binary = ":killall",
+    binary_name = "killall",
+)
+
+fx_packaged_binary(
+    name = "kstats_packaged",
+    binary = ":kstats",
+    binary_name = "kstats",
+)
+
+fx_packaged_binary(
+    name = "memgraph_packaged",
+    binary = ":memgraph",
+    binary_name = "memgraph",
+)
+
+fx_packaged_binary(
+    name = "ps_packaged",
+    binary = ":ps",
+    binary_name = "ps",
+)
+
+fx_packaged_binary(
+    name = "signal_packaged",
+    binary = ":signal",
+    binary_name = "signal",
+)
+
+fx_packaged_binary(
+    name = "threads_packaged",
+    binary = ":threads",
+    binary_name = "threads",
+)
+
+fx_packaged_binary(
+    name = "top_packaged",
+    binary = ":top",
+    binary_name = "top",
+)
+
+fx_packaged_binary(
+    name = "vmaps_packaged",
+    binary = ":vmaps",
+    binary_name = "vmaps",
+)
+
+fx_packaged_binary(
+    name = "vmos_packaged",
+    binary = ":vmos",
+    binary_name = "vmos",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "psutils.bootfs_files_package",
+    resources = [
+        ":handles_packaged",
+        ":kill_packaged",
+        ":killall_packaged",
+        ":kstats_packaged",
+        ":memgraph_packaged",
+        ":ps_packaged",
+        ":signal_packaged",
+        ":threads_packaged",
+        ":top_packaged",
+        ":vmaps_packaged",
+        ":vmos_packaged",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

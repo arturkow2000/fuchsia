@@ -1,0 +1,45 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":bazel_tests",
+    "server:tests",
+    "tests/sysmem/fuzz",
+    "tools:tests",
+  ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/sysmem/..." ]
+  exclude_tests = [
+    # Exported by :bazel_bootfs_tests instead, only in builds that install
+    # them in BootFS.
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v1",
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v2",
+  ]
+}
+
+# Exports the migrated Bazel `fx_bootfs_test()`s to `tests.json`, only in
+# builds whose product includes the bringup BootFS test files package, which is
+# where the tests are installed (see //src/bringup/tests/BUILD.bazel).
+# `:bazel_tests` excludes them for that reason.
+bazel_test_suite("bazel_bootfs_tests") {
+  visibility = [ "//src/bringup/tests:*" ]
+  tests = [
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v1",
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v2",
+  ]
+}
+
+group("tools") {
+  deps = [ "tools" ]
+}
+
+group("metrics") {
+  deps = [ "metrics" ]
+}

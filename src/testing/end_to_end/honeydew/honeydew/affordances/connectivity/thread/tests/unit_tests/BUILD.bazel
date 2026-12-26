@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "ot_cli_test",
+    srcs = ["ot_cli_test.py"],
+    test_args = ["-v"],
+    deps = ["//src/testing/end_to_end/honeydew"],
+)
+
+host_py_test(
+    name = "thread_test",
+    srcs = ["thread_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//sdk/fidl/fuchsia.lowpan.device:fuchsia.lowpan.device_python",
+        "//sdk/fidl/fuchsia.lowpan.thread:fuchsia.lowpan.thread_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/testing/end_to_end/honeydew",
+    ],
+)

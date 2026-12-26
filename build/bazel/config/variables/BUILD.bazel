@@ -1,0 +1,95 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "@bazel_skylib//rules:common_settings.bzl",
+    "bool_flag",
+    "int_flag",
+    "string_flag",
+)
+load("@fuchsia_build_info//:args.bzl", "idk_cross_compile_host_tools")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(dwarf_version)
+int_flag(
+    name = "dwarf_version",
+    build_setting_default = 5,
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(//build/config/compiler.gni:dwarf_version)
+
+# LINT.IfChange(compress_debuginfo)
+string_flag(
+    name = "compress_debuginfo",
+    build_setting_default = "",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(//build/config/compiler.gni:compress_debuginfo)
+
+# LINT.IfChange(debuginfo)
+string_flag(
+    name = "debuginfo",
+    build_setting_default = "debug",
+    values = [
+        "none",
+        "backtrace",
+        "debug",
+    ],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(
+#   //build/bazel/config/bazel_args.gni:debuginfo,
+#   //build/bazel/config/select/debuginfo/BUILD.bazel:debuginfo,
+#   //build/config/compiler.gni:debuginfo,
+# )
+
+# LINT.IfChange(valid_optimize_values)
+# The platform-specific "optimize" variable.
+string_flag(
+    name = "optimize",
+    build_setting_default = "none",
+    values = [
+        "none",
+        "debug",
+        "minimal",
+        "sanitizer",
+        "profile",
+        "coverage",
+        "moderate",
+        "moderate_lto",
+        "moderate_thinlto",
+        "size",
+        "size_lto",
+        "size_thinlto",
+        "speed",
+        "speed_lto",
+        "speed_thinlto",
+
+        # TODO(https://fxbug.dev/517626589): remove this when default is changed
+        "size_thinlto_clang",
+    ],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(
+#   //build/bazel/config/bazel_args.gni:valid_optimize_values,
+#   //build/bazel/config/select/optimize/BUILD.bazel:valid_optimize_values,
+#   //build/config/compilation_modes.gni:valid_optimize_values,
+#   //build/config/lto/BUILD.bazel:valid_optimize_values,
+# )
+
+# Whether IDK host tool molecules cross-compile host tools for all supported
+# host CPU architectures rather than only the current host CPU.
+#
+# Defaults to the `sdk_cross_compile_host_tools` GN build arg (via
+# `@fuchsia_build_info//:args.bzl`). Exposed as a `bool_flag` so analysis tests
+# can override both values without modifying `args.gn`.
+bool_flag(
+    name = "idk_cross_compile_host_tools",
+    build_setting_default = idk_cross_compile_host_tools,
+    visibility = [
+        "//build/bazel/bazel_idk/tests:__pkg__",
+        "//build/bazel/rules/idk/private:__pkg__",
+    ],
+)

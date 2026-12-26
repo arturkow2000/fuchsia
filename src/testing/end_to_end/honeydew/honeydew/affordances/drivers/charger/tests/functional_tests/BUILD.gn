@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+# Kept in GN for downstream vendor test targets that reference `:charger_test`
+# directly.
+bazel_test_suite("charger_test") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/drivers/charger/tests/functional_tests:charger_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+group("tests") {
+  testonly = true
+  public_deps = [ ":charger_test" ]
+}

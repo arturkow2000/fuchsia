@@ -1,0 +1,34 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "test_with_device",
+    testonly = True,
+    srcs = ["test_with_device.cc"],
+    hdrs = ["test_with_device.h"],
+    implementation_deps = ["//sdk/lib/sys/cpp"],
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
+        "//sdk/fidl/fuchsia.virtualization.hardware:fuchsia.virtualization.hardware_hlcpp",
+        "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+        "//src/lib/testing/loop_fixture",
+        "//src/virtualization/bin/vmm/device:lib",
+        "//zircon/system/ulib/virtio",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "virtio_queue_fake",
+    testonly = True,
+    srcs = ["virtio_queue_fake.cc"],
+    hdrs = ["virtio_queue_fake.h"],
+    visibility = ["//src/virtualization/bin/vmm/device:__pkg__"],
+    deps = ["//src/virtualization/bin/vmm/device:lib"],
+    alwayslink = True,
+)

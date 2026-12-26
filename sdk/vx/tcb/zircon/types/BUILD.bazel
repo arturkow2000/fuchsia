@@ -1,0 +1,75 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Trusted Lean 4 Zircon byte codecs and ABI primitive types/constants for VX."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/testing:golden_test.bzl", "golden_test")
+load("//build/vx:lean_library.bzl", "lean_library")
+load("//build/vx:zx_curry_library.bzl", "VX_SYSCALLS", "zx_curry_lean")
+
+package(default_applicable_licenses = ["//:license"])
+
+# 142 modeled TCB syscalls: `VX_SYSCALLS` (137 stable public vDSO syscalls,
+# slots `0..136`) followed by the 5 `@internal` kernel-trap entry points
+# (slots `137..141`), which are not exported by the vDSO ELF and therefore
+# cannot appear in `VX_SYSCALLS`. The 4 remaining `@internal` `*_via_kernel`
+# syscalls (`clock_get_monotonic`, `clock_get_boot`, `ticks_get`,
+# `ticks_get_boot`) are omitted here and modeled directly by trap number in
+# `SvcStep`.
+_TCB_SYSCALLS = VX_SYSCALLS + [
+    "zx_cprng_draw_once",
+    "zx_channel_call_noretry",
+    "zx_channel_call_finish",
+    "zx_channel_call_etc_noretry",
+    "zx_channel_call_etc_finish",
+]
+
+# Regenerates `zx.lean` from `//zircon/vdso:zx` and `_TCB_SYSCALLS` via zither so
+# `:zx_golden_test` (covered by `//sdk:bazel_tests` and `fx check-goldens`)
+# ensures the checked-in `Zx.lean` TCB file never drifts from `//zircon/vdso:zx`.
+zx_curry_lean(
+    name = "zx_generated",
+    allow_internal_syscalls = True,
+    syscalls = _TCB_SYSCALLS,
+)
+
+golden_test(
+    name = "zx_golden_test",
+    goldens = {
+        "Zx.lean": ":zx_generated",
+    },
+)
+
+lean_library(
+    name = "bytes",
+    src = "Bytes.lean",
+    role = "trusted",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//sdk/vx:__subpackages__"],
+    deps = [
+        "//sdk/vx/tcb/unicode:utf8",
+        "//third_party/arm64-semantics:arm64_trusted_pure_bytes",
+    ],
+)
+
+lean_library(
+    name = "zx",
+    src = "Zx.lean",
+    role = "trusted",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//sdk/vx:__subpackages__"],
+)
+
+lean_library(
+    name = "types",
+    src = "Types.lean",
+    role = "trusted",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//sdk/vx:__subpackages__"],
+    deps = [
+        ":bytes",
+        ":zx",
+    ],
+)

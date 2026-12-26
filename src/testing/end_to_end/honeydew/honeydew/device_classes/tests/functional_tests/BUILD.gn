@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+# Group containing all of the AndroidDevice functional test cases and their
+# dependencies.
+group("tests") {
+  testonly = true
+  public_deps = [ ":android_device_test" ]
+}
+
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("android_device_test") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/device_classes/tests/functional_tests:android_device_test" ]
+  test_kinds = [ "e2e" ]
+}

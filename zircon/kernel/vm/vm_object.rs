@@ -1,0 +1,4641 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+use super::arch_vm_aspace::{ArchVmICacheConsistencyManager, CachePolicy};
+use super::attribution::AttributionCounts;
+use super::page::VmPagePtr;
+use super::page_source::MultiPageRequest;
+use super::physmap::{is_physmap_phys_addr, paddr_to_physmap_ptr};
+use super::stream_size_manager::StreamSizeManager;
+use super::vm_mapping::{CurrentlyFaulting, VmMapping};
+use super::vm_mapping_observer::MappingTree;
+use super::vm_object_paged::VmObjectPaged;
+use super::vm_object_physical::VmObjectPhysical;
+use super::vm_page_list::{VmPageList, VmPageSpliceList};
+use crate::arch_rs::ops as arch_ops;
+use crate::btree::{LeafAction, SubtreeAction};
+use crate::kernel::deferred_deleter::{DeferredDeleteNode, enqueue_vm_object};
+use crate::kernel::relaxed_atomic::RelaxedAtomicU64;
+use crate::kernel::types::PAddr;
+use crate::ksync_kernel::{TrackedCriticalMutex, TrackedMutex};
+use crate::user_copy::{UserInPtr, UserOutPtr};
+use bitflags::bitflags;
+use core::convert::Infallible;
+use core::ffi::c_void;
+use core::marker::PhantomPinned;
+use core::mem::MaybeUninit;
+use core::pin::Pin;
+use core::ptr::NonNull;
+use debug::ltracef;
+use fbl::{
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, NameArray,
+    Recyclable, RefPtr,
+};
+use kalloc::AllocError;
+use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
+use lazy_init::{LazyInit, NoCheck};
+use page;
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
+use zx_status::Status;
+use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t};
+pub use zx_types::{zx_pager_vmo_stats_t, zx_vmo_lock_state_t};
+
+const LOCAL_TRACE: u32 = 0;
+
+/// Typesafe enum for resizability arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resizability {
+    Resizable,
+    NonResizable,
+}
+
+/// Argument which specifies the required snapshot semantics for the clone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotType {
+    /// All pages must appear as if a snapshot is performed at the moment of the clone.
+    Full,
+    /// Only pages already modified in the hierarchy need to appear as if a snapshot is performed
+    /// at the moment of the clone.
+    Modified,
+    /// No pages need to be initially snapshot, but they must have a snapshot taken if written.
+    OnWrite,
+}
+
+/// Different operations that `range_change_update*` can perform against any `VmMapping`s that are
+/// found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeChangeOp {
+    Unmap,
+    /// Unmap, harvest accessed bit & update the page queues.
+    UnmapAndHarvest,
+    RemoveWrite,
+    /// Unpin is not a 'real' operation in that it does not cause any actions, and is simply used as
+    /// a mechanism to allow the `VmCowPages` to trigger a search for any kernel mappings that are
+    /// still referencing an unpinned page.
+    DebugUnpin,
+}
+
+impl RangeChangeOp {
+    /// The `RangeChange` that performs `self` and is for no page fault.
+    #[inline]
+    pub(super) fn as_change(self) -> RangeChange<'static> {
+        match self {
+            RangeChangeOp::Unmap => RangeChange::Unmap,
+            RangeChangeOp::UnmapAndHarvest => RangeChange::UnmapAndHarvest,
+            RangeChangeOp::RemoveWrite => RangeChange::RemoveWrite,
+            RangeChangeOp::DebugUnpin => RangeChange::DebugUnpin,
+        }
+    }
+}
+
+/// What a range change does to each mapping that it reaches. These are the operations of
+/// `RangeChangeOp`, and the unmap of the shared zero page for a page fault.
+#[derive(Clone, Copy)]
+pub(super) enum RangeChange<'a> {
+    /// As `RangeChangeOp::Unmap`.
+    Unmap,
+    /// The unmap of the shared zero page after a page fault, which this holds, forked it. The
+    /// mapping that is faulting skips the unmap in the range of the fault, which the fault updates
+    /// or unmaps itself before it releases the lock of the VMO.
+    UnmapZeroPage(&'a CurrentlyFaulting<'a>),
+    /// As `RangeChangeOp::UnmapAndHarvest`.
+    UnmapAndHarvest,
+    /// As `RangeChangeOp::RemoveWrite`.
+    RemoveWrite,
+    /// As `RangeChangeOp::DebugUnpin`.
+    DebugUnpin,
+}
+
+/// Observer embedded in a dispatcher and notified when a [`VmObject`]'s child count drops to zero.
+///
+/// The callback is synchronized with [`VmObject::set_child_observer`] by `CHILD_OBSERVER_LOCK`,
+/// but is not otherwise synchronized with other VMO operations such as creating additional
+/// children; the observer implementation is responsible for synchronizing with child creation.
+pub struct VmObjectChildObserver {
+    on_zero_child: unsafe fn(*const Self),
+    _pin: PhantomPinned,
+}
+
+impl VmObjectChildObserver {
+    /// Creates a new [`VmObjectChildObserver`] whose callback is `on_zero_child`.
+    ///
+    /// # Safety
+    ///
+    /// When registered on a [`VmObject`] via [`VmObject::set_child_observer`], `on_zero_child`
+    /// must be safe to call with the registered pointer to `self` while `CHILD_OBSERVER_LOCK` is
+    /// held, for as long as the observer remains registered.
+    pub const unsafe fn new(on_zero_child: unsafe fn(*const Self)) -> Self {
+        Self { on_zero_child, _pin: PhantomPinned }
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<VmObjectChildObserver>;
+};
+
+/// The kind of child a [`VmObject`] is, as reported by [`VmObjectInterface::child_type`].
+///
+/// Extend this enum when new child types are supported with `zx_vmo_create_child()`.
+/// All `SNAPSHOT*` types are reported as `CowClone`, because they all implement CoW semantics,
+/// albeit in different ways to provide different guarantees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildType {
+    NotChild,
+    CowClone,
+    Slice,
+    Reference,
+}
+
+/// Hint type for [`VmObjectInterface::hint_range`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictionHint {
+    DontNeed,
+    AlwaysNeed,
+}
+
+/// Cache maintenance operation type for [`VmObjectInterface::cache_op`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheOpType {
+    Invalidate,
+    Clean,
+    CleanInvalidate,
+    Sync,
+}
+
+/// Argument that specifies the context in which we are supplying pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupplyOptions {
+    PagerSupply,
+    TransferData,
+    PhysicalPageProvider,
+}
+
+bitflags! {
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct VmObjectReadWriteOptions: u8 {
+        const NONE = 0;
+
+        /// If set, attempts to read past the end of a VMO will not cause a failure and only copy
+        /// the existing bytes instead (i.e. the requested length will be trimmed to the actual VMO
+        /// size).
+        const TRIM_LENGTH = (1 << 0);
+    }
+}
+
+pub use crate::vm::vm_cow_pages::VmCowPagesLockClass as VmObjectLockClass;
+
+pub type VmObjectMutex = KMutex<VmObjectLockClass, TrackedCriticalMutex>;
+
+/// Restricts [`VmObjectInterface`] implementations to the VM object types in this crate.
+pub(super) mod sealed {
+    /// Supertrait of [`super::VmObjectInterface`] that is only implemented by [`super::VmObject`],
+    /// `VmObjectPaged`, and `VmObjectPhysical`.
+    ///
+    /// # Safety
+    ///
+    /// Implementors must uphold every contract documented on [`super::VmObjectInterface`] that
+    /// unsafe code may rely on (for example, [`super::VmObjectInterface::set_mapping_cache_policy`]
+    /// validation and [`super::VmObjectInterface::size_locked`] accuracy).
+    pub unsafe trait Sealed {}
+}
+
+/// Common interface implemented by [`VmObject`] and its concrete VM object subtypes
+/// (`VmObjectPaged` and `VmObjectPhysical`).
+///
+/// [`VmObject`] implements this trait directly via `#[inline]` runtime dispatch on
+/// [`VmObject::is_paged`], avoiding indirect calls or fat pointers in long-lived structures like
+/// `VmMapping`. Callers that perform multiple operations on the same `&VmObject` can downcast once
+/// via [`VmObject::as_typed`], [`VmObject::as_paged`], or [`VmObject::as_physical`].
+///
+/// The trait is sealed (`unsafe trait Sealed`), so unsafe code may rely on the documented behavior
+/// of its methods: the only implementations are `VmObject`, `VmObjectPaged`, and
+/// `VmObjectPhysical`.
+pub trait VmObjectInterface: sealed::Sealed {
+    /// Returns a reference to the embedded base [`VmObject`].
+    fn vmo(&self) -> &VmObject;
+
+    /// Returns a reference to this VMO's mutex.
+    fn lock_ref(&self) -> &VmObjectMutex;
+
+    /// Returns the size of the VMO in bytes while holding the VMO lock.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (not another
+    /// VMO's).
+    unsafe fn size_locked(&self, token: &LockToken<'_, VmObjectLockClass>) -> u64;
+
+    /// Returns the size of the VMO in bytes.
+    fn size(&self) -> u64 {
+        ksync::lock!(let guard = self.lock_ref().lock());
+        // SAFETY: `guard` holds `self`'s own VMO lock.
+        unsafe { self.size_locked(guard.token()) }
+    }
+
+    /// Returns whether the VMO is resizable.
+    fn is_resizable(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the VMO is discardable.
+    fn is_discardable(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the VMO is contiguous.
+    fn is_contiguous(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the VMO is stream compatible.
+    fn is_stream_compatible(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the VMO is backed by a user pager.
+    fn is_user_pager_backed(&self) -> bool {
+        false
+    }
+
+    /// Returns true if the VMO's pages require dirty bit tracking.
+    fn is_dirty_tracked(&self) -> bool {
+        false
+    }
+
+    /// Resizes the VMO to the given size.
+    fn resize(&self, _size: u64) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Commits the specified range of pages in the VMO, finding physical pages to back it.
+    /// May block on user pager requests and must be called without locks held.
+    fn commit_range(&self, _offset: u64, _len: u64) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Commits and pins the specified range of pages in the VMO. `len` must be non-zero. `write`
+    /// indicates whether the range is being pinned for a write or a read.
+    /// May block on user pager requests and must be called without locks held.
+    fn commit_range_pinned(&self, offset: u64, len: u64, write: bool) -> Result<(), Status>;
+
+    /// Fetches content in the given range of the VMO. This should operate logically equivalent to
+    /// reading such that future reads are quicker.
+    /// May block on user pager requests and must be called without locks held.
+    fn prefetch_range(&self, offset: u64, len: u64) -> Result<(), Status>;
+
+    /// Decommits a range of pages from the VMO, freeing it back to the default state.
+    fn decommit_range(&self, _offset: u64, _len: u64) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Zeroes a range of the VMO. May release physical pages in the process.
+    /// May block on user pager requests and must be called without locks held.
+    fn zero_range(&self, _offset: u64, _len: u64) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Zeroes a range of the VMO and also untracks it from any kind of dirty tracking. For
+    /// committed pages, this means that they are released. And any kind of zero markers or
+    /// intervals that are inserted will not subscribe to dirty tracking.
+    fn zero_range_untracked(&self, _offset: u64, _len: u64) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Unpins the specified range of pages in the VMO. This asserts if it tries to unpin a page
+    /// that is already not pinned (do not expose this function to usermode).
+    fn unpin(&self, offset: u64, len: u64);
+
+    /// Checks if all pages in the provided range are pinned.
+    /// This is only intended to be used for debugging checks.
+    ///
+    /// Must not be called with the VMO lock held.
+    fn debug_is_range_pinned(&self, offset: u64, len: u64) -> bool;
+
+    /// Locks a range from being discarded by the kernel. Can fail if the range was already
+    /// discarded.
+    fn try_lock_range(&self, _offset: u64, _len: u64) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Locks a range from being discarded by the kernel. Guaranteed to succeed.
+    /// `zx_vmo_lock_state_t` is populated with relevant information about the locked and discarded
+    /// ranges.
+    fn lock_range(&self, _offset: u64, _len: u64) -> Result<zx_vmo_lock_state_t, Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Unlocks a range, making it available for the kernel to discard. The range could have been
+    /// locked either by `try_lock_range` or `lock_range`.
+    fn unlock_range(&self, _offset: u64, _len: u64) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Read/write operators against kernel pointers only.
+    /// May block on user pager requests and must be called without locks held.
+    ///
+    /// Reads `data.len()` bytes from the VMO at `offset` into `data`.
+    /// Returns a slice of initialized bytes on success.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Because this trait is sealed, when this returns `Ok(slice)`, all `data.len()` bytes of
+    /// `data` have been initialized in place (no short reads) and `slice.len() == data.len()`,
+    /// referencing `data` in place.
+    fn read<'a>(
+        &self,
+        _offset: u64,
+        _data: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Writes data from `data` slice into the VMO at `offset`.
+    /// May block on user pager requests and must be called without locks held.
+    fn write(&self, _offset: u64, _data: &[u8]) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Reads `size` bytes from the VMO at `offset` into user memory `buffer`.
+    ///
+    /// # Safety
+    ///
+    /// - Must uphold the `# Safety` contract of
+    ///   [`thread::soft_fault_in_range`](crate::kernel::thread::soft_fault_in_range) (for
+    ///   non-`ACCESS` faults) and `arch_copy_to_user_capture_faults(...,
+    ///   CopyContext::BlockingAllowed)`: called from thread context (`THREAD_RUNNING`,
+    ///   `thread::current_get()` non-null and initialized) with interrupts enabled (once the
+    ///   scheduler is active on the calling CPU), blocking permitted (`!blocking_disallowed()`),
+    ///   no spinlocks, active `ChainLockTransaction`, or locks held other than an untracked outer
+    ///   mutex disjoint from VMO, VM-fault, page-request, and queued deferred-deletion object
+    ///   destructor locks, and no aliasing Rust references to any installed `DeferredDeleteScope`
+    ///   on the calling thread.
+    /// - If `buffer` can fault on a non-kernel address, the current thread must either be a user
+    ///   thread or a kernel thread with an attached initialized, non-unified `Type::User`
+    ///   `VmAspace`.
+    unsafe fn read_user_bytes(
+        &self,
+        _buffer: UserOutPtr<u8>,
+        _offset: u64,
+        _size: usize,
+        _options: VmObjectReadWriteOptions,
+    ) -> (Result<(), Status>, usize) {
+        (Err(Status::NOT_SUPPORTED), 0)
+    }
+
+    /// Writes `size` bytes from user memory `buffer` into the VMO at `offset`.
+    ///
+    /// # Safety
+    ///
+    /// - Must uphold the `# Safety` contract of
+    ///   [`thread::soft_fault_in_range`](crate::kernel::thread::soft_fault_in_range) (for
+    ///   non-`ACCESS` faults) and `arch_copy_from_user_capture_faults(...,
+    ///   CopyContext::BlockingAllowed)`: called from thread context (`THREAD_RUNNING`,
+    ///   `thread::current_get()` non-null and initialized) with interrupts enabled (once the
+    ///   scheduler is active on the calling CPU), blocking permitted (`!blocking_disallowed()`),
+    ///   no spinlocks, active `ChainLockTransaction`, or locks held other than an untracked outer
+    ///   mutex disjoint from VMO, VM-fault, page-request, and queued deferred-deletion object
+    ///   destructor locks, and no aliasing Rust references to any installed `DeferredDeleteScope`
+    ///   on the calling thread.
+    /// - If `buffer` can fault on a non-kernel address, the current thread must either be a user
+    ///   thread or a kernel thread with an attached initialized, non-unified `Type::User`
+    ///   `VmAspace`.
+    unsafe fn write_user_bytes(
+        &self,
+        _buffer: UserInPtr<u8>,
+        _offset: u64,
+        _size: usize,
+        _options: VmObjectReadWriteOptions,
+        _on_bytes_transferred: Option<&mut dyn FnMut(u64, usize)>,
+    ) -> (Result<(), Status>, usize) {
+        (Err(Status::NOT_SUPPORTED), 0)
+    }
+
+    /// Executes `lookup_fn` on a given range of physical addresses within the VMO.
+    ///
+    /// Acquires the VMO lock, so must not be called with it held.
+    fn lookup_pages(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _lookup_fn: &mut dyn FnMut(u64, PAddr) -> Status,
+    ) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Attempts to lookup the given range in the VMO. If it exists and is physically contiguous
+    /// returns the paddr of the start of the range. The offset must be page aligned.
+    /// Ranges of length zero are considered invalid and will return `Status::INVALID_ARGS`.
+    ///
+    /// Acquires the VMO lock, so must not be called with it held.
+    fn lookup_contiguous(&self, _offset: u64, _len: u64) -> Result<PAddr, Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Takes pages out of this VMO and places them into the splice list.
+    /// `pages` must be a valid, initialized and empty splice list. The length of the range
+    /// is specified by the length of the splice list.
+    /// The caller must guarantee that there are no active writes to the source range, and that
+    /// there are no pinned pages in the source range. `offset` and `len` must be page aligned.
+    fn take_pages(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _pages: Pin<&mut VmPageSpliceList>,
+    ) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Supplies this VMO with pages for the range `[offset, offset + len)`. If this VMO already has
+    /// pages in the target range, the `options` field will dictate what happens: if `options` is
+    /// `SupplyOptions::TransferData`, the pages in the target range will be overwritten;
+    /// otherwise, the corresponding pages in `pages` will be freed.
+    /// `offset` and `len` must be page aligned.
+    /// May block on user pager requests and must be called without locks held.
+    ///
+    /// # Panics
+    ///
+    /// `VmObjectPaged`'s implementation panics, for a non-empty range of a non-contiguous VMO, if
+    /// `options` is `SupplyOptions::PhysicalPageProvider`, if `offset` or `len` is not page
+    /// aligned, or if `pages` is not finalized, at position 0 and of length `len`.
+    ///
+    /// # Preconditions
+    ///
+    /// The caller must meet these. The asserts in `VmObjectPaged`'s implementation check the first
+    /// three.
+    ///
+    /// - `options` is not `SupplyOptions::PhysicalPageProvider`.
+    /// - `offset` and `len` are page-aligned.
+    /// - `pages` is finalized, at position 0, and of length `len`.
+    /// - Each page in `pages` is an `OBJECT`-state page owned by its one slot and in no queue or
+    ///   list, and each reference in it is a live, non-temporary compressed reference of
+    ///   `pmm::node()`'s `VmCompression`, owned by its one slot, as `take_pages` leaves them.
+    ///   Known to be potentially soundness-relevant and not yet enforced by the type system
+    ///   (TODO(https://fxbug.dev/594818488)).
+    /// - The caller is in blockable thread context, with no spinlocks held, no active
+    ///   `ChainLockTransaction` and no locks held. Known to be potentially soundness-relevant and
+    ///   not yet enforced by the type system (TODO(https://fxbug.dev/594818488)).
+    fn supply_pages(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _pages: Pin<&mut VmPageSpliceList>,
+        _options: SupplyOptions,
+    ) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Indicates that page requests in `[offset, offset + len)` could not be fulfilled.
+    /// `error_status` specifies the error encountered. `offset` and `len` must be page aligned.
+    fn fail_page_requests(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _error_status: Status,
+    ) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Dirties pages in the VMO in `[offset, offset + len)`.
+    fn dirty_pages(&self, _offset: u64, _len: u64) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Enumerates dirty ranges in `[offset, offset + len)` in ascending order.
+    ///
+    /// `dyn`-compatible form of [`VmObjectInterfaceExt::enumerate_dirty_ranges`], which documents
+    /// the callback contract.
+    fn enumerate_dirty_ranges_raw(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _dirty_range_fn: &mut dyn FnMut(u64, u64, bool) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Query pager relevant VMO stats, e.g. whether the VMO has been modified. If `reset` is set
+    /// to true, the queried stats are reset as well, potentially affecting the queried state
+    /// returned by future calls to this function.
+    fn query_pager_vmo_stats(&self, _reset: bool) -> Result<zx_pager_vmo_stats_t, Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Indicates start of writeback for the range `[offset, offset + len)`. Any `Dirty` pages in
+    /// the range are transitioned to `AwaitingClean`, in preparation for transition to `Clean`
+    /// when the writeback is done (See `vm_cow_pages::pager::DirtyState` for details of these
+    /// states). `offset` and `len` must be page aligned. `is_zero_range` specifies whether the
+    /// caller intends to write back the specified range as zeros.
+    fn writeback_begin(&self, _offset: u64, _len: u64, _is_zero_range: bool) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Indicates end of writeback for the range `[offset, offset + len)`. Any `AwaitingClean`
+    /// pages in the range are transitioned to `Clean` (See `vm_cow_pages::pager::DirtyState` for
+    /// details of these states). `offset` and `len` must be page aligned.
+    fn writeback_end(&self, _offset: u64, _len: u64) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Hints how the specified range is intended to be used, so that the hint can be taken into
+    /// consideration when reclaiming pages under memory pressure (if applicable).
+    /// May block on user pager requests and must be called without locks held.
+    fn hint_range(&self, _offset: u64, _len: u64, _hint: EvictionHint) -> Result<(), Status> {
+        // Hinting trivially succeeds for unsupported VMO types.
+        Ok(())
+    }
+
+    /// Performs any page commits necessary for a VMO with high memory priority over the given
+    /// range. This method is always safe to call as it will internally check the memory priority
+    /// status and skip if necessary, so the caller does not need to worry about races with the VMO
+    /// no longer being high priority. As this may need to acquire the lock even to check the memory
+    /// priority, if the caller knows they have not caused this VMO to become high priority (i.e.
+    /// they have not called `change_high_priority_count_locked` with a positive value), then
+    /// calling this should be skipped for performance. This method has no return value as it is
+    /// entirely best effort and no part of its operation is needed for correctness.
+    fn commit_high_priority_pages(&self, _offset: u64, _len: u64) {
+        // This does nothing by default.
+    }
+
+    /// Provides the VMO with a user defined queryable byte aligned size. This provided size can
+    /// then be referenced in other operations, but otherwise has no effect. The VMO will never
+    /// read or act on this value unless instructed by user operations, and it is therefore the
+    /// responsibility of the user to ensure any synchronization of the reported value with the
+    /// operation being requested.
+    fn set_user_stream_size(&self, ssm: Option<RefPtr<StreamSizeManager>>);
+
+    /// Returns the parent's `user_id()` if this VMO has a parent, otherwise returns zero.
+    fn parent_user_id(&self) -> u64;
+
+    /// Returns the number of lookup steps that might be done by operations on this VMO. This would
+    /// typically be the depth of a parent chain and represent how many parents might need to be
+    /// traversed to find a page.
+    ///
+    /// What this returns is imprecise and not well defined, and so is for debug / diagnostic usage
+    /// only.
+    fn debug_lookup_depth(&self) -> u32 {
+        0
+    }
+
+    /// Dumps diagnostic information about the VMO.
+    fn dump(&self, depth: u32, verbose: bool);
+
+    /// Performs the specified cache operation on a range of the VMO.
+    ///
+    /// # Safety
+    ///
+    /// When `op` is [`CacheOpType::Invalidate`], cache invalidation may discard dirty cache lines
+    /// across the outward cache writeback granule (at most `page::SIZE`) covering any readable
+    /// page in `[offset, offset + len)` (committed in this VMO or an ancestor), so the caller must
+    /// ensure that no live Rust references to those pages exist and that no kernel code relies on
+    /// uncleaned CPU writes to those pages for soundness.
+    /// [`CacheOpType::Clean`], [`CacheOpType::CleanInvalidate`], and [`CacheOpType::Sync`] do not
+    /// discard dirty data and impose no additional preconditions.
+    unsafe fn cache_op(&self, _offset: u64, _len: u64, _op: CacheOpType) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Sets the mapping cache policy of the VMO.
+    ///
+    /// Implementations validate the request and leave the policy unchanged on failure. Callers
+    /// (including unsafe code) may rely on this:
+    /// - `Err(Status::BAD_STATE)` if the VMO has mappings, children or a parent. Paged VMOs also
+    ///   fail if they have pinned pages or references, are a reference, or are pager-backed or
+    ///   discardable and `cache_policy` is not cached. Physical VMOs treat a request for their
+    ///   current policy as a successful no-op.
+    ///
+    /// On success, `cache_policy` is used for every subsequent mapping of the VMO.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that mapping this VMO's memory with `cache_policy` is sound for all
+    /// future mappings of this VMO, i.e. that it does not introduce conflicting memory attributes
+    /// for the underlying physical memory (for example, cached mappings of device memory that must
+    /// not be cached).
+    unsafe fn set_mapping_cache_policy(&self, cache_policy: CachePolicy) -> Result<(), Status>;
+
+    /// Creates a copy-on-write clone VMO at the page-aligned offset and length.
+    /// Note: it is okay to start or extend past the size of the parent.
+    fn create_clone(
+        &self,
+        _resizable: Resizability,
+        _snapshot_type: SnapshotType,
+        _offset: u64,
+        _size: u64,
+        _copy_name: bool,
+    ) -> Result<RefPtr<VmObject>, Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Creates a child slice of this VMO.
+    fn create_child_slice(
+        &self,
+        _offset: u64,
+        _size: u64,
+        _copy_name: bool,
+    ) -> Result<RefPtr<VmObject>, Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Creates a child reference to this VMO, returning the child and whether it is the first
+    /// child.
+    fn create_child_reference(
+        &self,
+        _resizable: Resizability,
+        _offset: u64,
+        _size: u64,
+        _copy_name: bool,
+    ) -> Result<(RefPtr<VmObject>, bool), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Returns the child type of the VMO.
+    fn child_type(&self) -> ChildType;
+
+    /// Returns the number of bytes allocated in the kernel heap by this VMO.
+    fn heap_allocation_bytes(&self) -> usize {
+        0
+    }
+
+    /// Number of times pages have been evicted over the lifetime of this VMO. Evicted counts for
+    /// any decommit style event such as user pager eviction or zero page merging. One eviction
+    /// event could count for multiple pages being evicted, if those pages were evicted as a group.
+    fn reclamation_event_count(&self) -> u64 {
+        0
+    }
+
+    /// Gets a pointer to the page structure at the specified offset.
+    /// Valid flags are `fault::flag::*`.
+    ///
+    /// Acquires the VMO lock, so must not be called with it held.
+    ///
+    /// The returned page is not pinned: callers must only rely on the returned `VmPagePtr` and
+    /// `PAddr` while they otherwise guarantee the page remains owned by this VMO (e.g. by having
+    /// pinned the range), as the page may otherwise be decommitted, evicted or freed.
+    ///
+    /// `page_request` must be `Some` if any flags in `fault::flag::FAULT_MASK` are set, unless
+    /// the caller knows that the VMO is not paged.
+    ///
+    /// Returns `Err(Status::SHOULD_WAIT)` if the caller should try again after waiting on the
+    /// `MultiPageRequest`.
+    ///
+    /// Returns `Err(Status::NEXT)` if `page_request` supports batching and the current request
+    /// can be batched. The caller should continue to make successive `get_page` requests
+    /// until this returns `Err(Status::SHOULD_WAIT)`. If the caller runs out of requests, it
+    /// should finalize the request with `PageSource::FinalizeRequest`.
+    ///
+    /// # Safety
+    ///
+    /// * `offset` must be page aligned.
+    /// * If any flags in `fault::flag::FAULT_MASK` are set in `pf_flags` and the VMO is paged, the
+    ///   caller must ensure `page_request` is `Some`, and that it either holds no active request or
+    ///   holds a request that is being batched by successive `get_page` calls as described above.
+    unsafe fn get_page(
+        &self,
+        offset: u64,
+        pf_flags: u32,
+        page_request: Option<Pin<&MultiPageRequest>>,
+    ) -> Result<(VmPagePtr, PAddr), Status>;
+
+    /// Helper variant of `get_page` that will retry the operation after waiting on a `PageRequest`
+    /// if required. Asserts that the offset is page aligned.
+    ///
+    /// Must not be called with any locks held.
+    fn get_page_blocking(
+        &self,
+        _offset: u64,
+        _pf_flags: u32,
+    ) -> Result<(VmPagePtr, PAddr), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Detaches the underlying page source, if any. All future page requests will fail and any
+    /// clean pages will be released. Can be called multiple times.
+    fn detach_source(&self) {}
+
+    /// If this VMO has a backing page source, and that page source has a koid, then it is
+    /// returned. Otherwise returns `None`.
+    fn get_page_source_koid(&self) -> Option<zx_koid_t> {
+        None
+    }
+
+    /// Returns the number of physical bytes currently attributed to `[offset, offset + len)`.
+    fn get_attributed_memory_in_range(&self, _offset: u64, _len: u64) -> AttributionCounts {
+        AttributionCounts::zero()
+    }
+
+    /// Returns the number of physical bytes currently attributed to this VMO's parent when this VMO
+    /// is a reference.
+    fn get_attributed_memory_in_reference_owner(&self) -> AttributionCounts {
+        AttributionCounts::zero()
+    }
+
+    /// Returns the number of physical bytes currently attributed to this VMO.
+    fn get_attributed_memory(&self) -> AttributionCounts {
+        AttributionCounts::zero()
+    }
+}
+
+/// Generic convenience helpers layered on top of [`VmObjectInterface`].
+///
+/// These helpers are generic (and so not `dyn`-compatible), so they live in an extension trait
+/// that is blanket-implemented for every `VmObjectInterface` implementor, including
+/// `dyn VmObjectInterface`.
+pub trait VmObjectInterfaceExt: VmObjectInterface {
+    /// Acquires this VMO's mutex.
+    #[inline]
+    fn lock(
+        &self,
+    ) -> impl PinInit<KMutexGuard<'_, VmObjectLockClass, TrackedCriticalMutex>, Infallible> {
+        self.lock_ref().lock()
+    }
+
+    /// Executes `lookup_fn` on a given range of physical addresses within the VMO. Only pages that
+    /// are present and writable in this VMO will be enumerated. Any copy-on-write pages in our
+    /// parent will not be enumerated. The physical addresses given to `lookup_fn` should not be
+    /// retained in any way unless the range has also been pinned by the caller. Offsets provided
+    /// will be in relation to the object being queried, even if pages are actually from a parent
+    /// object where this is a slice.
+    ///
+    /// Ranges of length zero are considered invalid and will return `Err(Status::INVALID_ARGS)`.
+    /// Returning `Status::NEXT` from `lookup_fn` continues enumeration, `Status::STOP` stops
+    /// iteration early and returns `Ok(())`, and any other `Status` aborts early with
+    /// `Err(status)`.
+    fn lookup<T: Sized>(
+        &self,
+        offset: u64,
+        len: u64,
+        ctx: &mut T,
+        lookup_fn: fn(u64, PAddr, &mut T) -> Status,
+    ) -> Result<(), Status> {
+        self.lookup_pages(offset, len, &mut |off, pa| lookup_fn(off, pa, ctx))
+    }
+
+    /// Enumerates dirty ranges in the range `[offset, offset + len)` in ascending order, updating
+    /// any relevant VMO internal state required to perform the enumeration, and calls
+    /// `dirty_range_fn` on each dirty range (spanning `[range_offset, range_offset + range_len)`
+    /// where `range_is_zero` indicates whether the range is all zeros). `dirty_range_fn` can return
+    /// `Err(Status::NEXT)` to continue with the enumeration, `Err(Status::STOP)` to terminate the
+    /// enumeration successfully, and any other error code to terminate the enumeration early with
+    /// that error code.
+    fn enumerate_dirty_ranges<F>(
+        &self,
+        offset: u64,
+        len: u64,
+        mut dirty_range_fn: F,
+    ) -> Result<(), Status>
+    where
+        F: FnMut(u64, u64, bool) -> Result<(), Status>,
+    {
+        self.enumerate_dirty_ranges_raw(offset, len, &mut dirty_range_fn)
+    }
+
+    /// Read/write operators against user space pointers only.
+    ///
+    /// The number of bytes successfully processed is always returned, even upon error. This allows
+    /// for callers to still pass on this bytes transferred if a particular error was expected.
+    ///
+    /// May block on user pager requests and must be called without locks held.
+    ///
+    /// Bytes are guaranteed to be transferred in order from low to high offset.
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::read_user_bytes`]'s `# Safety` contract.
+    unsafe fn read_user<T>(
+        &self,
+        buffer: UserOutPtr<T>,
+        offset: u64,
+        size: usize,
+        options: VmObjectReadWriteOptions,
+    ) -> (Result<(), Status>, usize) {
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe { self.read_user_bytes(buffer.reinterpret::<u8>(), offset, size, options) }
+    }
+
+    /// Read/write operators against user space pointers only.
+    ///
+    /// The number of bytes successfully processed is always returned, even upon error. This allows
+    /// for callers to still pass on this bytes transferred if a particular error was expected.
+    ///
+    /// May block on user pager requests and must be called without locks held.
+    ///
+    /// Bytes are guaranteed to be transferred in order from low to high offset.
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    unsafe fn write_user<T>(
+        &self,
+        buffer: UserInPtr<T>,
+        offset: u64,
+        size: usize,
+        options: VmObjectReadWriteOptions,
+    ) -> (Result<(), Status>, usize) {
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe { self.write_user_bytes(buffer.reinterpret::<u8>(), offset, size, options, None) }
+    }
+
+    /// Read/write operators against user space pointers only.
+    ///
+    /// The number of bytes successfully processed is always returned, even upon error. This allows
+    /// for callers to still pass on this bytes transferred if a particular error was expected.
+    ///
+    /// May block on user pager requests and must be called without locks held.
+    ///
+    /// Bytes are guaranteed to be transferred in order from low to high offset.
+    ///
+    /// `on_bytes_transferred` is guaranteed to be called after bytes have been successfully
+    /// transferred from the user source to the VMO and will be called before the VMO lock is
+    /// dropped. As a result, operations performed within the callback should not take any other
+    /// locks or be long-running.
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    unsafe fn write_user_with_progress<T, F>(
+        &self,
+        buffer: UserInPtr<T>,
+        offset: u64,
+        size: usize,
+        options: VmObjectReadWriteOptions,
+        mut on_bytes_transferred: F,
+    ) -> (Result<(), Status>, usize)
+    where
+        F: FnMut(u64, usize),
+    {
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe {
+            self.write_user_bytes(
+                buffer.reinterpret::<u8>(),
+                offset,
+                size,
+                options,
+                Some(&mut on_bytes_transferred),
+            )
+        }
+    }
+}
+
+impl<T: VmObjectInterface + ?Sized> VmObjectInterfaceExt for T {}
+
+/// Canary magic value of a live `VmObject`.
+const VMO_MAGIC: u32 = fbl::magic(b"VMO_");
+
+/// Lock class for the singleton `CHILD_LIST_LOCK` critical mutex (registered with lockdep as
+/// `"VmObject::ChildListLock"`).
+///
+/// Usage of this lock happens on `VmObject` creation/deletion in situations where we are also
+/// either manipulating the heap and/or `ALL_VMOS.lock`. As such this lock does not end up
+/// receiving any contention, due to both being an infrequent operation and already effectively
+/// serialized by the aforementioned other global locks.
+///
+/// This lock is expected to be acquired after the VMO lock.
+#[derive(Debug, Copy, Clone)]
+pub(super) struct VmObjectChildListLockClass;
+
+ksync::declare_interned_string!(CHILD_LIST_LOCK_STRING_REG, "VmObject::ChildListLock");
+
+// SAFETY: `kernel.ld` places `KEEP(*(rust_lock_classes))` in writable `.data`;
+// `LockClassRegistration` matches `RustLockClassRegistrar`'s expected layout and alignment
+// (asserted in `lockdep`), with interior-mutable `state_storage` for C++ placement-new during
+// `call_constructors()`, and `CHILD_LIST_LOCK_STRING_REG` is a `'static` `InternedString`.
+#[unsafe(link_section = "rust_lock_classes")]
+#[used]
+static CHILD_LIST_LOCK_REGISTRATION: ksync::LockClassRegistration =
+    ksync::LockClassRegistration::with_flags(
+        CHILD_LIST_LOCK_STRING_REG,
+        <VmObjectChildListLockClass as LockClass>::FLAGS,
+    );
+
+impl LockClass for VmObjectChildListLockClass {
+    const ID: *mut c_void = CHILD_LIST_LOCK_REGISTRATION.get();
+    const FLAGS: ksync::LockFlags =
+        TrackedCriticalMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_SINGLETON_LOCK;
+}
+
+/// Type alias for the singleton `VmObject::ChildListLock` critical mutex.
+pub(super) type VmObjectChildListMutex = KMutex<VmObjectChildListLockClass, TrackedCriticalMutex>;
+
+/// Singleton critical mutex guarding `VmObject::children_list`, `VmObject::children_list_len`,
+/// `VmObject::child_list_node`, `VmObjectPaged::parent`, and `VmObjectPhysical::parent`.
+///
+/// # Invariants
+///
+/// Initialized at `LK_INIT_LEVEL_EARLIEST` by `vm_child_list_lock_init`, before SMP bringup or
+/// any `VmObject` creation or child-list access.
+static CHILD_LIST_LOCK: LazyInit<VmObjectChildListMutex, NoCheck> = LazyInit::uninit();
+
+const _: () = {
+    fn initialize_child_list_lock(_level: init::LkInitLevel) {
+        // SAFETY: `vm_child_list_lock_init` is unreachable outside this anonymous const block and
+        // runs once on the boot CPU with interrupts disabled at `LK_INIT_LEVEL_EARLIEST` (after
+        // `call_constructors()` registers `rust_lock_classes` and before SMP bringup or any
+        // `VmObject` creation or child-list access), so initialization is strictly serialized
+        // against all other accesses.
+        let Ok(()) = unsafe { Pin::static_ref(&CHILD_LIST_LOCK).init_pin(KMutex::init()) };
+    }
+
+    init::lk_init_hook!(
+        vm_child_list_lock_init,
+        initialize_child_list_lock,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
+};
+
+/// Lock class for the singleton `ALL_VMOS.lock` critical mutex (registered with lockdep as
+/// `"VmObject::AllVmosLock"`).
+///
+/// This lock is expected to be acquired before the VMO lock, `ChildListLock`, and
+/// `ChildObserverLock`.
+#[derive(Debug, Copy, Clone)]
+struct VmObjectAllVmosLockClass;
+
+ksync::declare_interned_string!(ALL_VMOS_LOCK_STRING_REG, "VmObject::AllVmosLock");
+
+// SAFETY: `kernel.ld` places `KEEP(*(rust_lock_classes))` in writable `.data`;
+// `LockClassRegistration` matches `RustLockClassRegistrar`'s expected layout and alignment
+// (asserted in `lockdep`), with interior-mutable `state_storage` for C++ placement-new during
+// `call_constructors()`, and `ALL_VMOS_LOCK_STRING_REG` is a `'static` `InternedString`.
+#[unsafe(link_section = "rust_lock_classes")]
+#[used]
+static ALL_VMOS_LOCK_REGISTRATION: ksync::LockClassRegistration =
+    ksync::LockClassRegistration::with_flags(
+        ALL_VMOS_LOCK_STRING_REG,
+        <VmObjectAllVmosLockClass as LockClass>::FLAGS,
+    );
+
+impl LockClass for VmObjectAllVmosLockClass {
+    const ID: *mut c_void = ALL_VMOS_LOCK_REGISTRATION.get();
+    const FLAGS: ksync::LockFlags =
+        TrackedCriticalMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_SINGLETON_LOCK;
+}
+
+/// Tag for the global list of all VMOs (`AllVmosList`).
+///
+/// # Invariants
+///
+/// Private to this module and used exclusively by the singleton `ALL_VMOS.list` (no other list may
+/// use `GlobalListTag`, so `global_list_node.in_container()` under `ALL_VMOS.lock` proves
+/// membership in `ALL_VMOS.list`).
+struct GlobalListTag;
+
+/// Unmanaged, shared-only pointer wrapper for entries in VMO intrusive lists
+/// (`AllVmosList::list`, `VmObject::children_list`, and `VmObjectPaged::reference_list`).
+///
+/// Intentionally does not implement `fbl::MutPtr`, so intrusive lists cannot expose mutable
+/// element accessors (`front_mut`, `iter_mut`, etc.) that would alias concurrent `&T` or
+/// `RefPtr<T>` handles.
+// Safety invariant: `self.0` points to a live, pinned, fully initialized heap-allocated `T`
+// (either an offset-0 `VmObject` base subobject of a `VmObjectPaged` / `VmObjectPhysical`, or a
+// `VmObjectPaged`) carrying full enclosing allocation provenance (exposed via `allocate_exposed`),
+// with no conflicting mutable borrows while the enclosing list's guarding lock (`ALL_VMOS.lock`,
+// `VmObject::ChildListLock`, or the shared `VmCowPages` lock) is held.
+#[repr(transparent)]
+pub(super) struct UnmanagedVmoPtr<T = VmObject>(NonNull<T>);
+
+impl UnmanagedVmoPtr<VmObject> {
+    /// Wraps `vmo` in an [`UnmanagedVmoPtr`] carrying the full enclosing `VmObjectPaged` /
+    /// `VmObjectPhysical` allocation provenance exposed at construction.
+    #[inline]
+    fn from_exposed(vmo: &VmObject) -> Self {
+        Self(NonNull::<VmObject>::with_exposed_provenance(NonNull::from(vmo).addr()))
+    }
+}
+
+impl UnmanagedVmoPtr<VmObjectPaged> {
+    /// Wraps `vmo` in an [`UnmanagedVmoPtr`] carrying the full `VmObjectPaged` allocation
+    /// provenance exposed at construction.
+    ///
+    /// # Safety
+    ///
+    /// * `vmo` must be a pinned, heap-allocated `VmObjectPaged` whose allocation provenance was
+    ///   exposed at construction.
+    /// * `vmo` must stay live, with no conflicting mutable borrows, for as long as the returned
+    ///   `UnmanagedVmoPtr` can be dereferenced, including via `fbl::PtrTraits::get_ref` or by an
+    ///   enclosing `DoublyLinkedList`.
+    #[inline]
+    pub(super) unsafe fn from_exposed_paged(vmo: &VmObjectPaged) -> Self {
+        Self(vmo.non_null_exposed())
+    }
+}
+
+// SAFETY: `UnmanagedVmoPtr<T>` is a transparent wrapper around `NonNull<T>` with identity
+// `into_raw`/`from_raw` conversions, no lifecycle management (`IS_MANAGED = false`), and
+// shared-only `get_ref`.
+unsafe impl<T> fbl::PtrTraits for UnmanagedVmoPtr<T> {
+    type Target = T;
+    const IS_MANAGED: bool = false;
+    #[inline]
+    fn into_raw(self) -> *mut T {
+        self.0.as_ptr()
+    }
+    /// Reconstructs an [`UnmanagedVmoPtr`] from a raw pointer previously returned by
+    /// [`Self::into_raw`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `raw` is non-null, was returned by [`Self::into_raw`], and upholds
+    /// `UnmanagedVmoPtr`'s safety invariant.
+    #[inline]
+    unsafe fn from_raw(raw: *mut T) -> Self {
+        // SAFETY: Per `# Safety`, `raw` is non-null and upholds `UnmanagedVmoPtr`'s safety
+        // invariant.
+        Self(unsafe { NonNull::new_unchecked(raw) })
+    }
+    #[inline]
+    fn get_ref(&self) -> &T {
+        // SAFETY: `UnmanagedVmoPtr`'s safety invariant (upheld by `AllVmosList::list`,
+        // `VmObject::children_list`, and `VmObjectPaged::reference_list`) guarantees `self.0`
+        // points to a live, initialized `T` with no conflicting mutable borrows while the
+        // enclosing list's guarding lock is held.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+/// Singleton container holding the global list of all VMOs and its guarding lock.
+///
+/// # Invariants
+///
+/// Only ever instantiated once in the singleton `ALL_VMOS` static; no other `AllVmosList` or
+/// `KMutex<VmObjectAllVmosLockClass, _>` instance may be created.
+#[ksync::guarded]
+struct AllVmosList {
+    #[mutex(VmObjectAllVmosLockClass)]
+    lock: KMutex<TrackedCriticalMutex>,
+
+    /// All live VMOs in creation order (oldest to newest).
+    // Safety invariant: Every entry points to the offset-0 `VmObject` base subobject of a live,
+    // pinned, fully initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` carrying full
+    // enclosing allocation provenance (exposed via `allocate_exposed`), and is removed from this
+    // list before any of its fields or storage are destroyed. `UnmanagedVmoPtr` does not implement
+    // `fbl::MutPtr`, so no mutable element references are ever handed out.
+    #[pin]
+    #[guarded_by(lock)]
+    list: DoublyLinkedList<UnmanagedVmoPtr, GlobalListTag>,
+}
+
+// Compile-time check that every non-list field of `AllVmosList` is `Sync`.
+const _: fn(&AllVmosList) = |a| {
+    fn assert_sync<T: Sync>(_: &T) {}
+    let AllVmosList { lock, list: _ } = a;
+    assert_sync(lock);
+};
+
+// SAFETY: `AllVmosList` is private to this module and only constructed once in `ALL_VMOS`. Its
+// `lock` field is `Sync` (asserted above), and all accesses to `list` (and to each linked
+// `VmObject`'s `global_list_node`) are serialized by acquiring `lock`. Every `UnmanagedVmoPtr`
+// stored in `list` points to a live, pinned `VmObject` whose live-mutated fields, along with those
+// of its enclosing concrete subtype (`VmObjectPaged` / `VmObjectPhysical`), are internally
+// synchronized through locks or atomics.
+unsafe impl Sync for AllVmosList {}
+
+/// Singleton list of all VMOs in the system.
+///
+/// # Invariants
+///
+/// Initialized at `LK_INIT_LEVEL_EARLIEST` by `vm_all_vmos_list_init`, before SMP bringup or any
+/// `VmObject` creation or enumeration.
+static ALL_VMOS: LazyInit<AllVmosList, NoCheck> = LazyInit::uninit();
+
+impl AllVmosList {
+    /// Returns a shared reference to the initialized global VMO list singleton.
+    ///
+    /// # Safety
+    ///
+    /// `ALL_VMOS` must have been initialized (i.e. this call runs after `LK_INIT_LEVEL_EARLIEST`
+    /// completes).
+    #[inline]
+    unsafe fn get() -> &'static Self {
+        // SAFETY: Per `# Safety`, `ALL_VMOS` has already been initialized at
+        // `LK_INIT_LEVEL_EARLIEST` by `vm_all_vmos_list_init`.
+        unsafe { ALL_VMOS.get_unchecked() }
+    }
+}
+
+const _: () = {
+    fn initialize_all_vmos_list(_level: init::LkInitLevel) {
+        let init = pin_init!(AllVmosList {
+            lock <- KMutex::init(),
+            list <- KCell::pin_init(DoublyLinkedList::new()),
+        });
+        // SAFETY: `vm_all_vmos_list_init` is unreachable outside this anonymous const block and
+        // runs once on the boot CPU with interrupts disabled at `LK_INIT_LEVEL_EARLIEST` (after
+        // `call_constructors()` registers `rust_lock_classes` and before SMP bringup or any
+        // `VmObject` creation or enumeration), so initialization is strictly serialized against
+        // all other accesses.
+        let Ok(()) = unsafe { Pin::static_ref(&ALL_VMOS).init_pin(init) };
+    }
+
+    init::lk_init_hook!(
+        vm_all_vmos_list_init,
+        initialize_all_vmos_list,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
+};
+
+/// Lock class for the singleton `VmObject::ChildObserverLock` mutex.
+///
+/// Usage of this lock happens on `VmObject` creation/deletion in situations where we are also
+/// either manipulating the heap and/or `ALL_VMOS.lock`. As such this lock does not end up
+/// receiving any contention, due to both being an infrequent operation and already effectively
+/// serialized by the aforementioned other global locks.
+///
+/// This lock is expected to be acquired before the VMO lock.
+#[derive(Debug, Copy, Clone)]
+struct VmObjectChildObserverLockClass;
+
+ksync::declare_interned_string!(CHILD_OBSERVER_LOCK_STRING_REG, "VmObject::ChildObserverLock");
+
+// SAFETY: `kernel.ld` places `KEEP(*(rust_lock_classes))` in writable `.data`;
+// `LockClassRegistration` matches `RustLockClassRegistrar`'s expected layout and alignment
+// (asserted in `lockdep`), with interior-mutable `state_storage` for C++ placement-new during
+// `call_constructors()`, and `CHILD_OBSERVER_LOCK_STRING_REG` is a `'static` `InternedString`.
+#[unsafe(link_section = "rust_lock_classes")]
+#[used]
+static CHILD_OBSERVER_LOCK_REGISTRATION: ksync::LockClassRegistration =
+    ksync::LockClassRegistration::with_flags(
+        CHILD_OBSERVER_LOCK_STRING_REG,
+        <VmObjectChildObserverLockClass as LockClass>::FLAGS,
+    );
+
+impl LockClass for VmObjectChildObserverLockClass {
+    const ID: *mut c_void = CHILD_OBSERVER_LOCK_REGISTRATION.get();
+    const FLAGS: ksync::LockFlags = TrackedMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_SINGLETON_LOCK;
+}
+
+/// Singleton mutex guarding `VmObject::child_observer`.
+///
+/// # Invariants
+///
+/// Initialized at `LK_INIT_LEVEL_EARLIEST` by `vm_child_observer_lock_init`, before SMP bringup or
+/// any `VmObject` creation or child-observer access.
+static CHILD_OBSERVER_LOCK: LazyInit<
+    KMutex<VmObjectChildObserverLockClass, TrackedMutex>,
+    NoCheck,
+> = LazyInit::uninit();
+
+const _: () = {
+    fn initialize_child_observer_lock(_level: init::LkInitLevel) {
+        // SAFETY: `vm_child_observer_lock_init` is unreachable outside this anonymous const block
+        // and runs once on the boot CPU with interrupts disabled at `LK_INIT_LEVEL_EARLIEST`
+        // (after `call_constructors()` registers `rust_lock_classes` and before SMP bringup or any
+        // `VmObject` creation or child-observer access), so initialization is strictly serialized
+        // against all other accesses.
+        let Ok(()) = unsafe { Pin::static_ref(&CHILD_OBSERVER_LOCK).init_pin(KMutex::init()) };
+    }
+
+    init::lk_init_hook!(
+        vm_child_observer_lock_init,
+        initialize_child_observer_lock,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
+};
+
+/// Tag for a parent VMO's intrusive child list (`VmObject::children_list`).
+// Safety invariant: Private to this module; each `VmObject::child_list_node` is linked in at most
+// one parent `VmObject`'s `children_list` under `VmObject::ChildListLock`.
+struct ChildListTag;
+
+/// The base vm object state embedded at offset 0 by concrete VM object subtypes (`VmObjectPaged`
+/// and `VmObjectPhysical`).
+///
+/// Can be created without mapping and used as a container of data, or mappable into an address
+/// space via `VmAddressRegion::create_vm_mapping`.
+///
+/// `VmObjectPaged` and `VmObjectPhysical` instances are allocated via `allocate_exposed` and
+/// destroyed via `destroy_deferred` / `free_exposed`, with their embedded `VmObject` initialized
+/// via [`VmObject::init`] and dropped via `PinnedDrop`. Every field mutated while the object is
+/// live uses interior mutability (`KCell`, intrusive list nodes' internal `UnsafeCell`s,
+/// `DeferredDeleteNode`'s `UnsafeCell`, or atomics). `canary`, `options`, and struct padding are
+/// immutable while live; `VmObject::destroy_deferred` recovers exposed allocation provenance after
+/// all `&VmObject` borrows end so concrete-subtype teardown (`VmObjectPaged::destroy_deferred` /
+/// `VmObjectPhysical::destroy_deferred`, including `Canary` zeroing and deallocation) cannot
+/// conflict with narrowed `&VmObject`-derived references.
+///
+/// None of the locks guarding `VmObject` state are stored in it: the VMO lock is owned by the
+/// enclosing subtype (see `VmObjectInterface::lock_ref`) and the rest are singletons. Each guarded
+/// field is therefore wrapped in a `KCell<_, LockClass>` (or, for `child_list_node` and
+/// `global_list_node`, private intrusive list nodes accessed only under
+/// `VmObjectChildListLockClass` and `VmObjectAllVmosLockClass`, respectively, while `delete_node`
+/// is mutated only under exclusive ownership once `ref_count` reaches zero) so that the Rust type
+/// system records which lock guards each field.
+///
+/// # Invariants
+///
+/// Every `VmObject` is the offset-0 `vmo` field of a live, heap-allocated `VmObjectPaged` if
+/// `is_paged()`, and the offset-0 embedded base subobject of a live, heap-allocated
+/// `VmObjectPhysical` otherwise. `options` is immutable, so this holds for the whole lifetime of
+/// the object. [`VmObject::init`] is `pub(super) unsafe` (called only for `VmObjectPaged` and
+/// `VmObjectPhysical`) while `<VmObject as Recyclable>::allocate` fails, so every `&VmObject`
+/// points into such an object.
+///
+/// `VmObjectPaged` and `VmObjectPhysical` expose their full enclosing allocation provenance via
+/// `allocate_exposed` before the object is published. Every field of `VmObject` mutated while live
+/// resides inside `UnsafeCell` (`KCell`, `DeferredDeleteNode`, `DoublyLinkedListNode`, or atomics),
+/// while `canary`, `options`, and struct padding bytes are immutable for the lifetime of the
+/// object, so recovering full enclosing allocation provenance via
+/// `core::ptr::with_exposed_provenance` does not conflict with active shared references.
+#[derive(DoublyLinkedListContainable)]
+#[pin_data(PinnedDrop)]
+pub struct VmObject {
+    /// Node for the parent's `children_list`, guarded by `VmObject::ChildListLock`.
+    // Safety invariant: All reads and writes to `child_list_node` (including `in_container()`)
+    // must occur while holding `VmObject::ChildListLock`, except initialization
+    // (`VmObject::init`) and destruction (`VmObject` drop) when exclusively owned and unlinked.
+    #[pin]
+    #[dll_node(tag = ChildListTag)]
+    child_list_node: DoublyLinkedListNode<VmObject>,
+    /// Reference count shared by this `VmObject` and its enclosing concrete subtype.
+    ref_count: fbl::RefCounted,
+    /// Structure guard (`"VMO_"` while live, zeroed on destruction by `Canary`'s destructor).
+    canary: fbl::Canary<VMO_MAGIC>,
+    /// Immutable after construction. `VmObject` only defines `PAGED`; the embedding subtype
+    /// extends it (see `VmObjectPaged::RESIZABLE` etc.).
+    options: u32,
+    /// Cache policy to use for mappings.
+    ///
+    /// # Safety
+    ///
+    /// Any stored policy is authorized for this VMO's backing memory (either the default unmapped
+    /// policy set at construction or a policy validated via `set_mapping_cache_policy`).
+    cache_policy: KCell<CachePolicy, VmObjectLockClass>,
+    /// `btree::BTree` of every mapping.
+    mapping_list: KCell<MappingTree, VmObjectLockClass>,
+    /// Intrusive list of every child.
+    // Safety invariant: Every entry points to the offset-0 `VmObject` base subobject of a live,
+    // pinned, fully initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical` of the same
+    // concrete subtype as `self`, carrying full enclosing allocation provenance (exposed via
+    // `allocate_exposed`), and is removed from this list before either the child or `self` is
+    // destroyed. `UnmanagedVmoPtr` does not implement `fbl::MutPtr`, so no mutable element
+    // references are ever handed out.
+    #[pin]
+    children_list:
+        KCell<DoublyLinkedList<UnmanagedVmoPtr, ChildListTag>, VmObjectChildListLockClass>,
+    /// Semi-const user ID (see `set_user_id`): set once, before the VMO becomes publicly visible,
+    /// by the dispatcher layer. While the dispatcher setting the ID and querying it is trivially
+    /// synchronized by the dispatcher, other parts of the VMO code (mostly debug related) may
+    /// racily inspect this ID before it gets set, so a relaxed atomic is used to avoid undefined
+    /// behavior.
+    user_id: RelaxedAtomicU64,
+    /// Number of entries in `mapping_list`.
+    mapping_list_len: KCell<u32, VmObjectLockClass>,
+    /// Number of entries in `children_list`.
+    children_list_len: KCell<u32, VmObjectChildListLockClass>,
+    /// The user-friendly VMO name (null-terminated, zero-padded). For debug purposes only; there
+    /// is no mechanism to get access to a VMO via this name.
+    name: KCell<NameArray<ZX_MAX_NAME_LEN>, VmObjectLockClass>,
+    /// This member, if not null, is used to signal the user-facing dispatcher.
+    // Safety invariant: Either null or a valid pointer to a live, pinned `VmObjectChildObserver`
+    // safe for `on_zero_child` callback invocations while `CHILD_OBSERVER_LOCK` is held until
+    // cleared via `set_child_observer(null())` or until `self` is destroyed.
+    child_observer: KCell<*const VmObjectChildObserver, VmObjectChildObserverLockClass>,
+    /// Singly-linked node used by unified deferred object destruction.
+    // Safety invariant: Stays `UNQUEUED` while `self` is live, is enqueued at most once on the
+    // `1 -> 0` reference-count transition under exclusive teardown ownership, and is unlinked
+    // before `VmObject::destroy_deferred` runs concrete subtype teardown.
+    #[pin]
+    delete_node: DeferredDeleteNode,
+    /// Node for the global VMO list (`AllVmosList`), guarded by `VmObjectAllVmosLockClass`.
+    // Safety invariant: All reads and writes to `global_list_node` (including `in_container()`)
+    // must occur while holding `VmObjectAllVmosLockClass`, except initialization
+    // (`VmObject::init`) and destruction (`VmObject` drop) when exclusively owned and unlinked.
+    #[pin]
+    #[dll_node(tag = GlobalListTag)]
+    global_list_node: DoublyLinkedListNode<VmObject>,
+}
+
+// Ensure that `MAX_SIZE + page::SIZE` doesn't overflow so no `VmObject`s need to worry about
+// overflow for loop bounds.
+zr::static_assert!(VmObject::MAX_SIZE <= !(page::MASK as u64) - page::SIZE as u64);
+zr::static_assert!(VmObject::MAX_SIZE.is_multiple_of(page::SIZE as u64));
+
+#[pinned_drop]
+impl PinnedDrop for VmObject {
+    fn drop(self: Pin<&mut Self>) {
+        self.assert_canary();
+        ltracef!("{:p}\n", self.as_ref().get_ref());
+
+        let this = self.project();
+        debug_assert!(this.mapping_list.get_inner_mut().is_empty());
+        debug_assert!(this.children_list.get_pinned_mut().is_empty());
+        // `global_list_node` is dropped automatically after this method returns, asserting
+        // `!in_container()` via `DoublyLinkedListNode::drop` without re-acquiring
+        // `AllVmosList::lock`.
+    }
+}
+
+// Manual `Send` and `Sync` impls are required because `child_list_node`, `mapping_list`,
+// `children_list`, `child_observer`, and `global_list_node` contain raw pointers that do not
+// auto-implement `Send + Sync`.
+//
+// SAFETY: Transferring ownership of, or destroying, a `VmObject` (including via
+// `RefPtr<VmObject>`) across kernel threads is sound because standalone `VmObject`s cannot be
+// safely constructed (`<VmObject as Recyclable>::allocate` always fails and `VmObject::init` is
+// `pub(super) unsafe`, called only for `VmObjectPaged` and `VmObjectPhysical`), so every `VmObject`
+// is the offset-0 base subobject of a kernel-heap-allocated `VmObjectPaged` or `VmObjectPhysical`,
+// neither of which has thread-local affinity:
+// - `child_list_node`, `global_list_node`: Private intrusive doubly-linked list nodes linking into
+//   parent `children_list` and `ALL_VMOS` with no thread-local affinity.
+// - `ref_count`, `canary`, `options`, `user_id`, `delete_node`: All `Send`, using atomic
+//   operations, immutable metadata, or exclusive teardown ownership.
+// - `cache_policy`, `mapping_list_len`, `children_list_len`, `name`: `KCell` wrappers over plain
+//   `Send` values with no thread-local affinity.
+// - `mapping_list`, `children_list`: `KCell` wrappers over intrusive / B-tree containers holding
+//   non-owning pointers (`NonNull<VmMapping>`) or addresses (`MappingKey`) of kernel-heap
+//   `VmMapping` / `VmObject` instances with no thread-local affinity. The B-tree's nodes come from
+//   the global slab allocator, whose slabs are guarded by their own mutexes, so dropping the tree
+//   on any thread is sound.
+// - `child_observer`: `KCell` holding an optional raw pointer to a live kernel-heap
+//   `VmObjectChildObserver` (`VmObjectDispatcher` or `IoBufferDispatcher`) with no thread-local
+//   affinity.
+// - Atomic refcounting and cross-thread `recycle`: `RefCounted::release` performs a `Release`
+//   atomic decrement paired with an `Acquire` fence on the last reference so all prior accesses on
+//   other threads happen-before `VmObject::recycle` -> `DeferredDeleter` ->
+//   `VmObject::destroy_deferred`, which dispatches concrete subtype teardown valid on any kernel
+//   thread in blockable thread context.
+unsafe impl Send for VmObject {}
+
+// SAFETY: Sharing `&VmObject` concurrently across multiple kernel threads cannot cause data races
+// or unsynchronized interior mutation:
+// - `canary`, `options`, and struct padding are immutable while live; `ref_count`
+//   (`fbl::RefCounted`) and `user_id` (`RelaxedAtomicU64`) use atomic operations.
+// - `child_list_node` and `global_list_node` are private intrusive list nodes backed by internal
+//   `UnsafeCell`s and accessed only under the singleton `VmObject::ChildListLock` and
+//   `ALL_VMOS.lock` (`VmObjectAllVmosLockClass`), respectively, except during exclusive
+//   construction and destruction.
+// - `delete_node` (`DeferredDeleteNode`) is `Sync` and mutated only under exclusive ownership
+//   after `ref_count` reaches zero.
+// - Every remaining live-mutated field (`cache_policy`, `mapping_list`, `mapping_list_len`, and
+//   `name` under this VMO's lock; `children_list` and `children_list_len` under the singleton
+//   `VmObject::ChildListLock`; and `child_observer` under the singleton `CHILD_OBSERVER_LOCK`)
+//   lives inside `KCell` (`UnsafeCell`) and is accessed only while holding its respective mutex.
+// - Concurrent `RefPtr::from_ref`, `Clone`, and `Drop` operations across threads synchronize via
+//   `ref_count`'s atomic counter, ensuring `VmObject::recycle` runs only after the final strong
+//   reference is released. Non-owning list walkers (`ALL_VMOS`, `ChildListLock`, and `VmCowPages`
+//   `paged_ref`/`reference_list`) may still form shared borrows concurrently after
+//   `ref_count == 0` until `destroy_deferred` unlinks under those locks; they only read immutable
+//   fields or access synchronized interior-mutable fields (`UnsafeCell`/atomics), never mutating
+//   immutable fields or calling `AddRef`.
+unsafe impl Sync for VmObject {}
+
+// Compile-time check that `VmObject` and `RefPtr<VmObject>` implement `Send + Sync`, and
+// exhaustive field destructure forcing any newly added field to be audited against the manual
+// `Send`/`Sync` impls above.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    const _: fn(&VmObject, &RefPtr<VmObject>) = |vmo, ref_ptr| {
+        assert_send_sync(vmo);
+        assert_send_sync(ref_ptr);
+        let VmObject {
+            child_list_node: _,
+            ref_count,
+            canary,
+            options,
+            cache_policy,
+            mapping_list: _,
+            children_list: _,
+            user_id,
+            mapping_list_len,
+            children_list_len,
+            name,
+            child_observer: _,
+            delete_node,
+            global_list_node: _,
+        } = vmo;
+        assert_send_sync(ref_count);
+        assert_send_sync(canary);
+        assert_send_sync(options);
+        assert_send_sync(cache_policy);
+        assert_send_sync(user_id);
+        assert_send_sync(mapping_list_len);
+        assert_send_sync(children_list_len);
+        assert_send_sync(name);
+        assert_send_sync(delete_node);
+    };
+};
+
+/// Typed view of a [`VmObject`] after a single [`VmObject::is_paged`] check.
+#[derive(Clone, Copy)]
+pub enum VmObjectRef<'a> {
+    Paged(&'a VmObjectPaged),
+    Physical(&'a VmObjectPhysical),
+}
+
+impl VmObject {
+    /// Maximum size of a `VmObject` in bytes.
+    pub const MAX_SIZE: u64 = VmPageList::MAX_SIZE;
+
+    /// The only `options` bit defined by `VmObject` itself: the VMO is a `VmObjectPaged`.
+    pub(super) const PAGED: u32 = 1 << 0;
+
+    /// Initializes a [`VmObject`] base subobject in place.
+    ///
+    /// Leaves `ref_count` unadopted (`fbl::RefCounted::new()`), `cache_policy` set to the given
+    /// `cache_policy`, empty `mapping_list` and `children_list`, zero `user_id` and empty `name`,
+    /// null `child_observer`, and unlinked `child_list_node`, `delete_node`, and
+    /// `global_list_node`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold [`VmObject`]'s `# Invariants`:
+    ///
+    /// - The initialized `VmObject` must be the offset-0 pinned base subobject of a live
+    ///   kernel-heap-allocated (post-`LK_INIT_LEVEL_HEAP`) `VmObjectPaged` (if `options &
+    ///   Self::PAGED != 0`) or `VmObjectPhysical` (if `options & Self::PAGED == 0`) allocated via
+    ///   `allocate_exposed` / `kalloc::DefaultAllocator`, matching the deallocator invoked by
+    ///   [`VmObject::destroy_deferred`]. `VmObject` reads no other bit of `options`; the
+    ///   enclosing subtype defines them.
+    /// - The full enclosing allocation's provenance must be exposed (via `allocate_exposed`) before
+    ///   publishing any `&VmObject` or `RefPtr<VmObject>`.
+    /// - `ref_count` must be adopted (e.g., via `RefPtr::pin_init`) before creating or sharing any
+    ///   `RefPtr`.
+    /// - `cache_policy` must uphold `VmObject::cache_policy`'s safety invariant (an authorized
+    ///   policy for this VMO's backing memory, such as the default unmapped policy for the
+    ///   concrete subtype).
+    /// - Before this `VmObject` is dropped, it must have no active mappings or children, and must
+    ///   not be linked in `ALL_VMOS`, any parent's `children_list`, or any `DeferredDeleteScope`.
+    pub(super) unsafe fn init(options: u32, cache_policy: CachePolicy) -> impl PinInit<Self> {
+        pin_init!(&this in Self {
+            child_list_node: DoublyLinkedListNode::new(),
+            ref_count: fbl::RefCounted::new(),
+            canary: fbl::Canary::new(),
+            options,
+            cache_policy: KCell::new(cache_policy),
+            mapping_list: KCell::new(MappingTree::new()),
+            children_list <- KCell::pin_init(DoublyLinkedList::new()),
+            user_id: RelaxedAtomicU64::new(0),
+            mapping_list_len: KCell::new(0),
+            children_list_len: KCell::new(0),
+            name: KCell::new(NameArray::EMPTY),
+            child_observer: KCell::new(core::ptr::null()),
+            delete_node: DeferredDeleteNode::new(),
+            global_list_node: {
+                ltracef!("{:p}\n", this.as_ptr());
+                DoublyLinkedListNode::new()
+            },
+        })
+    }
+
+    /// Helper to round to the VMO size multiple (which is `page::SIZE`) without overflowing.
+    pub fn round_size(size: u64) -> Result<u64, Status> {
+        let mask = page::MASK as u64;
+        let rounded = size.checked_add(mask).ok_or(Status::OUT_OF_RANGE)? & !mask;
+        Ok(rounded)
+    }
+
+    /// Returns true if the object is backed by RAM and can be cast to a `VmObjectPaged`; if false,
+    /// this is a `VmObjectPhysical`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The return value is immutable for the lifetime of `self`. It is `true` if and only if
+    /// `self` is the offset-0 embedded base subobject of a live `VmObjectPaged`, and `false` if and
+    /// only if `self` is the offset-0 embedded base subobject of a live `VmObjectPhysical`.
+    #[inline]
+    pub fn is_paged(&self) -> bool {
+        self.options & Self::PAGED != 0
+    }
+
+    /// Returns the raw option bitmask stored in `VmObject`.
+    #[inline]
+    pub(super) fn options(&self) -> u32 {
+        self.options
+    }
+
+    /// Asserts that the `VmObject` canary is intact, panicking otherwise.
+    #[inline]
+    pub(super) fn assert_canary(&self) {
+        self.canary.assert();
+    }
+
+    /// Downcasts a `RefPtr<VmObject>` by value into a `RefPtr<VmObjectPaged>` if it is a paged VMO.
+    #[inline]
+    pub fn downcast_paged(this: RefPtr<Self>) -> Option<RefPtr<VmObjectPaged>> {
+        if !this.is_paged() {
+            core::hint::cold_path();
+            return None;
+        }
+        let raw = RefPtr::into_raw(this);
+        // Recover full enclosing allocation provenance exposed at `VmObjectPaged` construction, in
+        // case `this` was created via `RefPtr::from_ref(&vmo)` with provenance narrowed to
+        // `size_of::<VmObject>()`.
+        let paged = core::ptr::with_exposed_provenance_mut::<VmObjectPaged>(raw.addr());
+        // SAFETY: `is_paged()` is true, so by the `VmObject` invariants `raw` is non-null,
+        // properly aligned for `VmObjectPaged`, and points to the offset-0 embedded base subobject
+        // of a live `VmObjectPaged` whose full allocation provenance was exposed at construction.
+        // `RefPtr::into_raw` transferred ownership of the shared reference count without dropping
+        // it, and `VmObjectPaged::recycle` forwards to `VmObject::recycle` (enqueuing the same
+        // allocation onto `DeferredDeleter` for `VmObjectPaged::destroy_deferred`).
+        Some(unsafe { RefPtr::from_raw(paged) })
+    }
+
+    /// Downcasts a `&VmObject` into a `&VmObjectPaged` if it is a paged VMO.
+    #[inline]
+    pub fn as_paged(&self) -> Option<&VmObjectPaged> {
+        if self.is_paged() {
+            let ptr = core::ptr::with_exposed_provenance::<VmObjectPaged>(
+                core::ptr::from_ref(self).addr(),
+            );
+            // SAFETY: `self.is_paged()` is true, so by the `VmObject` invariants `ptr` is
+            // non-null, properly aligned for `VmObjectPaged`, and points to the offset-0 embedded
+            // base subobject of a live `VmObjectPaged` valid for the lifetime of `self`, whose
+            // full enclosing allocation provenance was exposed at construction. Every field of
+            // `VmObject` and `VmObjectPaged` mutated while live uses interior mutability
+            // (`UnsafeCell`), and their remaining fields (including `canary`, `options`,
+            // `cow_pages`, `cow_range`, and struct padding) are immutable while live.
+            Some(unsafe { ptr.as_ref_unchecked() })
+        } else {
+            None
+        }
+    }
+
+    /// Downcasts a `&VmObject` into a `&VmObjectPhysical` without checking `is_paged()`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `!self.is_paged()` holds (i.e. `self` is the offset-0 base
+    /// subobject of a `VmObjectPhysical`).
+    #[inline]
+    unsafe fn as_physical_unchecked(&self) -> &VmObjectPhysical {
+        debug_assert!(!self.is_paged());
+        let ptr = core::ptr::with_exposed_provenance::<VmObjectPhysical>(
+            core::ptr::from_ref(self).addr(),
+        );
+        // SAFETY: By `# Safety`, `!self.is_paged()`, so by the `VmObject` invariants `ptr` is
+        // non-null, properly aligned for `VmObjectPhysical`, and points to the offset-0 embedded
+        // base subobject of a live `VmObjectPhysical` valid for the lifetime of `self`, whose full
+        // enclosing allocation provenance was exposed at construction. Every field of `VmObject`
+        // and `VmObjectPhysical` mutated while live uses interior mutability (`UnsafeCell`), and
+        // their remaining fields (`canary`, `options`, `size`, `base`, `is_slice`,
+        // `parent_user_id`, and struct padding) are immutable while live.
+        unsafe { ptr.as_ref_unchecked() }
+    }
+
+    /// Downcasts a `&VmObject` into a `&VmObjectPhysical` if it is a physical VMO.
+    #[inline]
+    pub fn as_physical(&self) -> Option<&VmObjectPhysical> {
+        if !self.is_paged() {
+            // SAFETY: `!self.is_paged()` was just checked.
+            Some(unsafe { self.as_physical_unchecked() })
+        } else {
+            None
+        }
+    }
+
+    /// Returns a typed view of this VMO after checking [`Self::is_paged`] once.
+    #[inline]
+    pub fn as_typed(&self) -> VmObjectRef<'_> {
+        if let Some(paged) = self.as_paged() {
+            VmObjectRef::Paged(paged)
+        } else {
+            core::hint::cold_path();
+            // SAFETY: `self.as_paged()` returned `None`, so `!self.is_paged()`.
+            VmObjectRef::Physical(unsafe { self.as_physical_unchecked() })
+        }
+    }
+
+    /// Sets the name of the object.
+    #[inline(never)]
+    pub fn set_name(&self, name: &NameArray<ZX_MAX_NAME_LEN>) -> Result<(), Status> {
+        self.assert_canary();
+        ksync::lock!(let mut guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.name`.
+        *unsafe { self.name.get_mut(guard.as_mut().token_mut()) } = *name;
+        Ok(())
+    }
+
+    /// Sets the name of the object. May truncate internally.
+    ///
+    /// Characters after the first NUL byte in `name` are ignored.
+    #[inline(never)]
+    pub fn set_name_from_bytes(&self, name: &[u8]) -> Result<(), Status> {
+        self.set_name(&NameArray::from_bytes(name))
+    }
+
+    /// Returns a null-terminated name, or the empty string if `set_name` has not been called.
+    #[inline]
+    pub fn get_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
+        let mut out = MaybeUninit::uninit();
+        *self.get_name_into(&mut out)
+    }
+
+    /// Writes a null-terminated name into `out_name` and returns it as initialized.
+    ///
+    /// Unlike `get_name`, this writes the name once, directly into the caller's slot, which the
+    /// dispatchers' `get_name_into` use to avoid a 32-byte stack temporary and an extra copy.
+    #[inline(never)]
+    pub fn get_name_into<'a>(
+        &self,
+        out_name: &'a mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
+    ) -> &'a NameArray<ZX_MAX_NAME_LEN> {
+        self.assert_canary();
+        ksync::lock!(let guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.name`.
+        out_name.write(*unsafe { self.name.get(guard.token()) })
+    }
+
+    /// Writes a null-terminated name directly into `out_name`.
+    ///
+    /// For callers that already own a destination `[u8; ZX_MAX_NAME_LEN]`, this avoids a 32-byte
+    /// temporary and an extra copy.
+    #[inline(never)]
+    pub fn get_name_into_bytes(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
+        self.assert_canary();
+        ksync::lock!(let guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.name`.
+        *out_name = *unsafe { self.name.get(guard.token()) }.as_array();
+    }
+
+    /// Returns a null-terminated name while holding `self`'s object lock.
+    ///
+    /// # Safety
+    ///
+    /// `token` must witness ownership of `self`'s own object lock (not another VMO's).
+    #[inline]
+    pub(super) unsafe fn get_name_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmObjectLockClass>,
+    ) -> &'a NameArray<ZX_MAX_NAME_LEN> {
+        self.assert_canary();
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock.
+        unsafe { self.get_name_locked_unchecked(token) }
+    }
+
+    /// Like [`VmObject::get_name_locked`], but does not assert the canary of `self`: the caller is
+    /// expected to have asserted it.
+    ///
+    /// # Safety
+    ///
+    /// `token` must witness ownership of `self`'s own object lock (not another VMO's).
+    #[inline]
+    pub(super) unsafe fn get_name_locked_unchecked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmObjectLockClass>,
+    ) -> &'a NameArray<ZX_MAX_NAME_LEN> {
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
+        // `self.name`.
+        unsafe { self.name.get(token) }
+    }
+
+    /// Returns a reference to the initialized singleton `VmObject::ChildObserverLock` mutex.
+    #[inline]
+    fn child_observer_lock(&self) -> &'static KMutex<VmObjectChildObserverLockClass, TrackedMutex> {
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
+        // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
+        // `LK_INIT_LEVEL_EARLIEST`, so `CHILD_OBSERVER_LOCK` is initialized.
+        unsafe { CHILD_OBSERVER_LOCK.get_unchecked() }
+    }
+
+    /// Returns a reference to the singleton `VmObject::ChildListLock` critical mutex.
+    #[inline]
+    pub(super) fn child_list_lock(&self) -> &'static VmObjectChildListMutex {
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
+        // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
+        // `LK_INIT_LEVEL_EARLIEST`, so `CHILD_LIST_LOCK` is initialized.
+        unsafe { CHILD_LIST_LOCK.get_unchecked() }
+    }
+
+    /// Returns whether this VMO currently has any children.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `token` witnesses ownership of the singleton
+    /// `VmObject::ChildListLock` (obtained from [`VmObject::child_list_lock`], not another
+    /// `KMutex<VmObjectChildListLockClass, _>` instance).
+    #[inline]
+    pub(super) unsafe fn has_children_locked(
+        &self,
+        token: &LockToken<'_, VmObjectChildListLockClass>,
+    ) -> bool {
+        // SAFETY: Per `# Safety`, `token` witnesses the singleton `VmObject::ChildListLock`
+        // guarding `self.children_list_len`.
+        *unsafe { self.children_list_len.get(token) } != 0
+    }
+
+    /// Updates `self.cache_policy` while `self`'s object lock is held.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `token` witnesses exclusive ownership of `self`'s own object lock (not another VMO's).
+    /// - Either `cache_policy` matches `self`'s existing cache policy, or `self` currently has no
+    ///   active mappings, children, or parent (this helper does not re-check those conditions).
+    /// - Mapping `self`'s memory with `cache_policy` satisfies
+    ///   [`VmObjectInterface::set_mapping_cache_policy`]'s `# Safety` contract (no conflicting
+    ///   memory attributes).
+    #[inline]
+    pub(super) unsafe fn set_cache_policy_locked(
+        &self,
+        token: &mut LockToken<'_, VmObjectLockClass>,
+        cache_policy: CachePolicy,
+    ) {
+        // SAFETY: Per `# Safety`, `token` belongs to `self`'s own object lock guarding
+        // `self.cache_policy`.
+        *unsafe { self.cache_policy.get_mut(token) } = cache_policy;
+    }
+
+    /// Initializes `cache_policy` on a newly constructed, unpublished `VmObject`.
+    ///
+    /// Takes `*mut Self` rather than `Pin<&mut Self>` so only the `cache_policy` field is mutably
+    /// borrowed, avoiding retagging any other fields of `VmObject` (such as `children_list`'s
+    /// self-referential sentinel pointer).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `this` is non-null, aligned for `VmObject`, points into a single live allocation covering
+    ///   at least `size_of::<VmObject>()` bytes, carries write provenance covering
+    ///   `(*this).cache_policy`, and points to an initialized `VmObject` that has not yet been
+    ///   published to any other thread, with no active Rust borrows of `(*this).cache_policy`.
+    /// - `cache_policy` upholds `VmObject::cache_policy`'s invariant (either the default unmapped
+    ///   policy for a newly created VMO, or a policy authorized for `this`'s backing memory).
+    #[inline]
+    pub(super) unsafe fn init_cache_policy(this: *mut Self, cache_policy: CachePolicy) {
+        // SAFETY: Per `# Safety`, `this` is aligned for `VmObject`, in bounds of a single live
+        // allocation, and valid for writes to `(*this).cache_policy` with exclusive unpublished
+        // access and no overlapping borrows. Field projection `&mut (*this).cache_policy` only
+        // borrows the `cache_policy` place without forming `&mut Self`.
+        let cell = unsafe { &mut (*this).cache_policy };
+        *cell.get_inner_mut() = cache_policy;
+    }
+
+    /// Copies `src`'s name into `self` while `src`'s object lock is held.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `src_token` witnesses that `src`'s own object lock is currently held by the calling
+    ///   thread (with no active Rust `&mut` borrow of `src.name`).
+    /// - The calling thread has exclusive access to `self.name` (either by holding `self`'s own
+    ///   object lock or because `self` has not yet been published to any other thread), with no
+    ///   active Rust `&` or `&mut` borrow of `self.name`.
+    #[inline]
+    pub(super) unsafe fn copy_name_locked(
+        &self,
+        src: &VmObject,
+        src_token: &LockToken<'_, VmObjectLockClass>,
+    ) {
+        if core::ptr::eq(self, src) {
+            core::hint::cold_path();
+            return;
+        }
+        // SAFETY: Per `# Safety`, `src_token` witnesses ownership of `src`'s own object lock
+        // guarding `src.name`.
+        let src_name = *unsafe { src.name.get(src_token) };
+        // SAFETY: Per `# Safety`, the calling thread has exclusive access to `self.name` (either
+        // by holding `self`'s own object lock or because `self` has not yet been published to any
+        // other thread) with no overlapping borrows, and `!core::ptr::eq(self, src)`. `KCell`
+        // stores its payload inside `UnsafeCell` and uses the token solely as an aliasing/access
+        // witness without inspecting runtime lock state.
+        let mut dst_token = unsafe { LockToken::<VmObjectLockClass>::new() };
+        // SAFETY: `dst_token` witnesses exclusive access to `self.name` as justified above.
+        *unsafe { self.name.get_mut(&mut dst_token) } = src_name;
+    }
+
+    /// Calls `func` on every VMO in the system, from oldest to newest. Stops if `func` returns an
+    /// error, returning the error value.
+    ///
+    /// Acquires and holds `ALL_VMOS.lock` (`VmObjectAllVmosLockClass`) across all `func`
+    /// invocations. Yielded VMOs may concurrently have a reference count of zero while entering
+    /// destruction and waiting on `ALL_VMOS.lock` in their destructor (before any fields are torn
+    /// down).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `ALL_VMOS` has been initialized (i.e. this call runs after `LK_INIT_LEVEL_EARLIEST`
+    ///   completes).
+    /// - This call runs in blockable thread context with no spinlocks held, no active
+    ///   `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
+    ///   (`VmObjectAllVmosLockClass`) or any lock ordered after it.
+    /// - `func` does not re-enter any operation that acquires `ALL_VMOS.lock` or mutates
+    ///   `AllVmosList` or any VMO's `global_list_node`.
+    /// - `func` does not acquire a strong [`RefPtr`] (`RefPtr::from_ref` / `add_ref`) on any
+    ///   yielded VMO (a dying VMO waiting on `ALL_VMOS.lock` may have a zero reference count,
+    ///   panicking in debug builds or causing double-free/use-after-free in release builds), and
+    ///   does not drop any upgraded `RefPtr<VmObject>` before `for_each` returns (which would
+    ///   self-deadlock on `ALL_VMOS.lock` if it drops the final reference).
+    pub unsafe fn for_each<F>(mut func: F) -> Result<(), Status>
+    where
+        F: FnMut(&VmObject) -> Result<(), Status>,
+    {
+        // SAFETY: Per `# Safety`, `ALL_VMOS` has been initialized (after
+        // `LK_INIT_LEVEL_EARLIEST`).
+        let all_vmos = unsafe { AllVmosList::get() };
+        ksync::lock!(let guard = all_vmos.lock_lock());
+        for vmo in guard.list().forward_iter() {
+            if let Err(err) = func(vmo) {
+                core::hint::cold_path();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds this VMO to the global VMO list.
+    ///
+    /// Must be called in blockable thread context with no spinlocks held, no active
+    /// `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
+    /// (`VmObjectAllVmosLockClass`) or any lock ordered after it (`VmObject::lock`,
+    /// `VmObject::ChildListLock`, or `VmObject::ChildObserverLock`).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `self` is not already in the global VMO list, no concurrent call adds `self` to the
+    ///   global VMO list, and `self` remains pinned and live at its address until removed via
+    ///   [`Self::remove_from_global_list`] during destruction.
+    /// - All fields of `self` and its enclosing concrete subtype are fully initialized prior to
+    ///   this call, with no subsequent unsynchronized mutations, because concurrent
+    ///   [`Self::for_each`] readers may inspect `self` as soon as `ALL_VMOS.lock` is released.
+    #[inline]
+    pub(super) unsafe fn add_to_global_list(&self) {
+        // Recover full enclosing allocation provenance exposed at `VmObjectPaged` /
+        // `VmObjectPhysical` construction (per `VmObject`'s `# Invariants`) so the pointer stored
+        // in `AllVmosList` carries full read/write provenance over the enclosing object.
+        let ptr = UnmanagedVmoPtr::from_exposed(self);
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
+        // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
+        // `LK_INIT_LEVEL_EARLIEST`, so `ALL_VMOS` is initialized.
+        let all_vmos = unsafe { AllVmosList::get() };
+        ksync::lock!(let mut guard = all_vmos.lock_lock());
+        // SAFETY: Per `# Safety` and `VmObject`'s `# Invariants`, `ptr` carries full enclosing
+        // allocation provenance for a pinned, fully initialized `VmObject` that is not currently
+        // in the global list (the only list `GlobalListTag` is used with) with no concurrent
+        // addition, and remains live at this address until removed via `remove_from_global_list`
+        // before destruction. `UnmanagedVmoPtr` does not implement `fbl::MutPtr`, so `AllVmosList`
+        // never hands out mutable element references. Links `self` at the tail of `ALL_VMOS.list`.
+        unsafe {
+            guard.as_mut().list_mut().push_back_raw(ptr);
+        }
+    }
+
+    /// Removes this VMO from the global VMO list.
+    ///
+    /// Must be called in blockable thread context with no spinlocks held, no active
+    /// `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
+    /// (`VmObjectAllVmosLockClass`) or any lock ordered after it (`VmObject::lock`,
+    /// `VmObject::ChildListLock`, or `VmObject::ChildObserverLock`).
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `self` is not currently in the global VMO list.
+    pub(super) fn remove_from_global_list(&self) {
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
+        // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
+        // `LK_INIT_LEVEL_EARLIEST`, so `ALL_VMOS` is initialized.
+        let all_vmos = unsafe { AllVmosList::get() };
+        ksync::lock!(let mut guard = all_vmos.lock_lock());
+        // SAFETY: `guard` holds the singleton `ALL_VMOS.lock`.
+        let in_list = unsafe { self.in_global_list_locked(guard.token()) };
+        debug_assert!(in_list);
+        // Keep a release-build guard for soundness so safe callers cannot call `erase` on an
+        // unlinked node.
+        if !in_list {
+            core::hint::cold_path();
+            return;
+        }
+        // SAFETY: By `in_global_list_locked`'s `# Safety-usable invariant`, `in_list == true`
+        // proves `self` is linked in `guard.list()` (`ALL_VMOS.list`). Unlinks `self` (leaving
+        // `!global_list_node.in_container()`) and discards the unmanaged `UnmanagedVmoPtr`.
+        unsafe {
+            guard.as_mut().list_mut().erase(self);
+        }
+    }
+
+    /// Returns true if this VMO is currently in the global VMO list while `ALL_VMOS.lock` is held.
+    ///
+    /// # Safety
+    ///
+    /// `_token` must witness ownership of the singleton `ALL_VMOS.lock` (not another
+    /// `KMutex<VmObjectAllVmosLockClass, _>` instance).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Because `GlobalListTag` is private to this module and used exclusively by `ALL_VMOS.list`,
+    /// returning `true` guarantees `self` is currently linked in `ALL_VMOS.list`.
+    #[inline]
+    unsafe fn in_global_list_locked(
+        &self,
+        _token: &LockToken<'_, VmObjectAllVmosLockClass>,
+    ) -> bool {
+        self.global_list_node.in_container()
+    }
+
+    /// Returns true if this VMO is currently in the global VMO list.
+    ///
+    /// Acquires `ALL_VMOS.lock` to avoid data races with concurrent list insertions and removals
+    /// updating neighboring node links.
+    #[cfg(ktest)]
+    fn in_global_list(&self) -> bool {
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
+        // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
+        // `LK_INIT_LEVEL_EARLIEST`, so `ALL_VMOS` is initialized.
+        let all_vmos = unsafe { AllVmosList::get() };
+        ksync::lock!(let guard = all_vmos.lock_lock());
+        // SAFETY: `guard` holds the singleton `ALL_VMOS.lock`.
+        unsafe { self.in_global_list_locked(guard.token()) }
+    }
+
+    /// Adds `child` to this VMO's child list and returns true if the dispatcher matching `user_id`
+    /// should be notified about the first child being added.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `token` witnesses exclusive ownership of the singleton `VmObject::ChildListLock`
+    ///   (obtained from [`VmObject::child_list_lock`], not another
+    ///   `KMutex<VmObjectChildListLockClass, _>` instance).
+    /// - `self` and `child` have the same concrete subtype (`self.is_paged() == child.is_paged()`),
+    ///   because `VmObjectPaged::rehome_children_on_destroy` downcasts every entry in
+    ///   `children_list`.
+    /// - `child` is distinct from `self` (`!core::ptr::eq(self, child)`), is not currently in any
+    ///   VMO's child list, and remains pinned and live at its address until removed via
+    ///   [`Self::remove_child`] / [`Self::drop_child_and_check_empty_locked`] /
+    ///   [`Self::pop_front_child_locked`].
+    /// - `child` is removed from `self`'s child list before `self` is destroyed, and `self`
+    ///   remains pinned and live at its address until then (the intrusive list stores a sentinel
+    ///   derived from `&self.children_list`).
+    #[inline]
+    pub(super) unsafe fn add_child_locked(
+        &self,
+        token: &mut LockToken<'_, VmObjectChildListLockClass>,
+        child: &VmObject,
+    ) -> bool {
+        self.assert_canary();
+        // Recover full enclosing allocation provenance exposed at `VmObjectPaged` /
+        // `VmObjectPhysical` construction (per `VmObject`'s `# Invariants`) so
+        // `VmObjectPaged::rehome_children_on_destroy` can soundly downcast entries.
+        let ptr = UnmanagedVmoPtr::from_exposed(child);
+        // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of the singleton
+        // `VmObject::ChildListLock` guarding `self.children_list`, and `self` is pinned in place
+        // on the kernel heap (see `VmObject`'s `# Invariants`).
+        let list = unsafe { self.children_list.get_pinned_mut_locked(token) };
+        // SAFETY: Per `# Safety`, `ptr` points to a distinct, live, pinned `VmObject` of the same
+        // concrete subtype that is not currently in any child list and remains live until removed
+        // before either object is destroyed. `UnmanagedVmoPtr` does not implement `fbl::MutPtr`.
+        unsafe {
+            list.push_front_raw(ptr);
+        }
+        // SAFETY: `token` witnesses exclusive ownership of the singleton `VmObject::ChildListLock`
+        // guarding `self.children_list_len`.
+        let len = unsafe { self.children_list_len.get_mut(token) };
+        *len += 1;
+        *len == 1
+    }
+
+    /// Unlinks `child` from `self`'s child list under `VmObject::ChildListLock` and returns `true`
+    /// if `self` now has zero children.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `token` witnesses exclusive ownership of the singleton `VmObject::ChildListLock`
+    ///   (obtained from [`VmObject::child_list_lock`], not another
+    ///   `KMutex<VmObjectChildListLockClass, _>` instance).
+    /// - `child` is currently linked in `self`'s `children_list`.
+    #[inline]
+    pub(super) unsafe fn drop_child_and_check_empty_locked(
+        &self,
+        token: &mut LockToken<'_, VmObjectChildListLockClass>,
+        child: &VmObject,
+    ) -> bool {
+        self.assert_canary();
+        // SAFETY: Per `# Safety`, `token` witnesses the singleton `VmObject::ChildListLock`
+        // guarding `self.children_list_len`.
+        debug_assert!(*unsafe { self.children_list_len.get(token) } > 0);
+        // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of the singleton
+        // `VmObject::ChildListLock` guarding `self.children_list`, and `self` is pinned in place
+        // on the kernel heap (see `VmObject`'s `# Invariants`).
+        let list = unsafe { self.children_list.get_pinned_mut_locked(token) };
+        // SAFETY: Per `# Safety`, `child` is currently linked in `self`'s `children_list`.
+        let erased = unsafe { list.erase(child) };
+        debug_assert!(erased.is_some());
+        // SAFETY: `token` witnesses exclusive ownership of the singleton `VmObject::ChildListLock`
+        // guarding `self.children_list_len`.
+        let len = unsafe { self.children_list_len.get_mut(token) };
+        *len -= 1;
+        *len == 0
+    }
+
+    /// Unlinks and returns the first entry of the child list, or `None` if it is empty. Does not
+    /// update the child count.
+    ///
+    /// # Safety
+    ///
+    /// - `token` must witness exclusive ownership of the singleton `VmObject::ChildListLock`
+    ///   (obtained from [`VmObject::child_list_lock`], not another
+    ///   `KMutex<VmObjectChildListLockClass, _>` instance).
+    /// - `self` must be being destroyed, and nothing may subsequently read
+    ///   `self.children_list_len` or call [`Self::drop_child_and_check_empty_locked`] on `self`.
+    ///
+    /// # Postconditions
+    ///
+    /// Any returned `Some(ptr)` points to the offset-0 `VmObject` base subobject of a live,
+    /// pinned, fully initialized `VmObjectPaged` or `VmObjectPhysical` of the same concrete
+    /// subtype as `self`, properly aligned for that subtype, carrying full enclosing allocation
+    /// provenance, with no conflicting `&mut` borrows or writes to `Freeze` fields while
+    /// `VmObject::ChildListLock` is held.
+    #[inline]
+    pub(super) unsafe fn pop_front_child_locked(
+        &self,
+        token: &mut LockToken<'_, VmObjectChildListLockClass>,
+    ) -> Option<NonNull<VmObject>> {
+        // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of the singleton
+        // `VmObject::ChildListLock` guarding `self.children_list`, and `self` is pinned in place
+        // on the kernel heap (see `VmObject`'s `# Invariants`).
+        let list = unsafe { self.children_list.get_pinned_mut_locked(token) };
+        list.pop_front().map(|c| c.0)
+    }
+
+    /// Acquires `CHILD_OBSERVER_LOCK` and notifies `self`'s child observer (if any) that `self`
+    /// reached zero children.
+    ///
+    /// Must be called without holding `VmObject::ChildListLock` or any lock ordered after
+    /// `VmObject::ChildObserverLock` (including any VMO object lock).
+    #[inline(never)]
+    pub(super) fn notify_zero_children(&self) {
+        ksync::lock!(let observer_guard = self.child_observer_lock().lock());
+
+        // Signal the dispatcher that there are no more child VMOs.
+        // SAFETY: `observer_guard` holds the singleton `CHILD_OBSERVER_LOCK` guarding
+        // `self.child_observer`.
+        let observer = *unsafe { self.child_observer.get(observer_guard.token()) };
+        if !observer.is_null() {
+            // SAFETY: By `VmObject::child_observer`'s safety invariant (enforced by
+            // `set_child_observer` and `VmObjectChildObserver::new`), any non-null `child_observer`
+            // points to a live, pinned `VmObjectChildObserver` whose `on_zero_child` callback is
+            // safe to invoke with `observer` while `CHILD_OBSERVER_LOCK` is held.
+            unsafe {
+                ((*observer).on_zero_child)(observer);
+            }
+        }
+    }
+
+    /// Removes `child` from this VMO and notifies the child observer if the new child count is
+    /// zero. `adopt` must hold `VmObject::ChildListLock`.
+    ///
+    /// Must be called without holding any lock ordered after `VmObject::ChildObserverLock`
+    /// (including any VMO object lock), because this method acquires `CHILD_OBSERVER_LOCK` after
+    /// releasing `ChildListLock`.
+    ///
+    /// # Safety
+    ///
+    /// `child` must currently be linked in `self`'s `children_list`.
+    pub(super) unsafe fn remove_child(
+        &self,
+        child: &VmObject,
+        adopt: Pin<&mut ksync::Adoptable<'_, VmObjectChildListLockClass, TrackedCriticalMutex>>,
+    ) {
+        // The observer may call back into this object so we must release the shared lock to
+        // prevent any self-deadlock. We explicitly release the lock prior to acquiring the
+        // `ChildObserverLock` as otherwise we have a lock ordering issue, since we already allow
+        // the shared lock to be acquired whilst holding the `ChildObserverLock`.
+        let zero_children = ksync::with_lock(self.child_list_lock().adopt(adopt), |mut guard| {
+            // SAFETY: `guard` exclusively holds the singleton `VmObject::ChildListLock`, and
+            // `child` membership is forwarded from `# Safety`.
+            unsafe { self.drop_child_and_check_empty_locked(guard.as_mut().token_mut(), child) }
+        });
+        if zero_children {
+            self.notify_zero_children();
+        }
+    }
+
+    /// Sets the child observer for the VMO.
+    ///
+    /// The associated `VmObjectDispatcher` will set an observer to notify user mode.
+    ///
+    /// Acquires `ChildObserverLock` before updating the observer pointer, so passing
+    /// `core::ptr::null()` synchronizes with and waits for any in-flight `on_zero_child` callback
+    /// to finish before returning.
+    ///
+    /// # Safety
+    ///
+    /// `child_observer` must be null or point to a live, pinned `VmObjectChildObserver` whose
+    /// `on_zero_child` callback is safe to invoke with `child_observer` under `ChildObserverLock`
+    /// until cleared via `set_child_observer(core::ptr::null())` or until `self` is destroyed.
+    pub unsafe fn set_child_observer(&self, child_observer: *const VmObjectChildObserver) {
+        ksync::lock!(let mut guard = self.child_observer_lock().lock());
+        // SAFETY: `guard` holds the singleton `CHILD_OBSERVER_LOCK` guarding
+        // `self.child_observer`.
+        *unsafe { self.child_observer.get_mut(guard.as_mut().token_mut()) } = child_observer;
+    }
+
+    /// Returns true if a child observer is currently registered on this VMO.
+    pub fn is_child_observer_valid(&self) -> bool {
+        ksync::lock!(let guard = self.child_observer_lock().lock());
+        // SAFETY: `guard` holds the singleton `CHILD_OBSERVER_LOCK` guarding
+        // `self.child_observer`.
+        !(*unsafe { self.child_observer.get(guard.token()) }).is_null()
+    }
+
+    /// Returns the mapping cache policy of the VMO.
+    pub fn get_mapping_cache_policy(&self) -> CachePolicy {
+        ksync::lock!(let guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock.
+        unsafe { self.get_mapping_cache_policy_locked(guard.token()) }
+    }
+
+    /// Returns the mapping cache policy of the VMO while its object lock is held.
+    ///
+    /// # Safety
+    ///
+    /// `token` must witness ownership of `self`'s own object lock (not another VMO's).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The returned value satisfies `VmObject::cache_policy`'s safety invariant: it is authorized
+    /// for `self`'s backing memory.
+    #[inline]
+    pub(super) unsafe fn get_mapping_cache_policy_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+    ) -> CachePolicy {
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
+        // `self.cache_policy`.
+        *unsafe { self.cache_policy.get(token) }
+    }
+
+    /// Attempt to add a new mapping to the mapping list of this object. Can fail with
+    /// `Status::NO_MEMORY`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mapping` is already in `self`'s mapping list.
+    ///
+    /// # Safety
+    ///
+    /// - `token` must witness exclusive ownership of `self`'s own object lock (not another VMO's).
+    /// - The mapping tree retains a raw pointer to `mapping` until removed. The caller must ensure
+    ///   that `mapping` remains pinned and live at its current address (and that its
+    ///   `object_offset` does not change, no `&mut VmMapping` is formed, and its non-`UnsafeCell`
+    ///   bytes are not mutated while linked) until removed via [`Self::remove_mapping_locked`]
+    ///   (or `self` is dropped) if this call returns `Ok(())`.
+    pub(super) unsafe fn add_mapping_locked(
+        &self,
+        token: &mut LockToken<'_, VmObjectLockClass>,
+        mapping: &VmMapping,
+    ) -> Result<(), Status> {
+        self.assert_canary();
+        // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of `self`'s own object lock
+        // guarding `self.mapping_list`.
+        let tree = unsafe { self.mapping_list.get_mut(token) };
+        // SAFETY: Per `# Safety`, `mapping` remains pinned, initialized, and live with stable
+        // `object_offset`, no `&mut VmMapping` alias, and no non-`UnsafeCell` mutation until
+        // removed via `remove_mapping_locked` (or `self` is dropped).
+        unsafe { tree.insert(mapping) }?;
+        // SAFETY: `token` witnesses exclusive ownership of `self`'s own object lock guarding
+        // `self.mapping_list_len`.
+        *unsafe { self.mapping_list_len.get_mut(token) } += 1;
+        Ok(())
+    }
+
+    /// Removes `mapping` from this VMO's mapping list.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mapping` is not currently present in `self`'s mapping list.
+    ///
+    /// # Safety
+    ///
+    /// `token` must witness exclusive ownership of `self`'s own object lock (not another VMO's).
+    pub(super) unsafe fn remove_mapping_locked(
+        &self,
+        token: &mut LockToken<'_, VmObjectLockClass>,
+        mapping: &VmMapping,
+    ) {
+        self.assert_canary();
+        // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of `self`'s own object lock
+        // guarding `self.mapping_list`.
+        let tree = unsafe { self.mapping_list.get_mut(token) };
+        assert!(tree.erase(mapping), "mapping must be in mapping_list");
+        // SAFETY: `token` witnesses exclusive ownership of `self`'s own object lock guarding
+        // `self.mapping_list_len`.
+        let len = unsafe { self.mapping_list_len.get_mut(token) };
+        debug_assert!(*len > 0);
+        *len -= 1;
+    }
+
+    /// Sets the value returned by `user_id()`. May only be called once.
+    #[inline]
+    pub fn set_user_id(&self, user_id: u64) {
+        self.assert_canary();
+        debug_assert!(self.user_id.load() == 0);
+        self.user_id.store(user_id);
+    }
+
+    /// Returns a user ID associated with this VMO, or zero.
+    ///
+    /// Used to hold a zircon koid for dispatcher-wrapped VMOs.
+    #[inline]
+    pub fn user_id(&self) -> u64 {
+        self.assert_canary();
+        self.user_id_unchecked()
+    }
+
+    /// Like [`VmObject::user_id`], but does not assert the canary of `self`: the caller is
+    /// expected to have asserted it. This is not `unsafe`: the canary is a diagnostic, and no
+    /// safety condition depends on it.
+    #[inline]
+    pub(super) fn user_id_unchecked(&self) -> u64 {
+        self.user_id.load()
+    }
+
+    /// Returns the number of children of the VMO.
+    pub fn num_children(&self) -> u32 {
+        self.assert_canary();
+        ksync::lock!(let guard = self.child_list_lock().lock());
+        // SAFETY: `guard` holds the singleton `VmObject::ChildListLock` guarding
+        // `self.children_list_len`.
+        *unsafe { self.children_list_len.get(guard.token()) }
+    }
+
+    /// Returns the number of mappings of the VMO.
+    pub fn num_mappings(&self) -> u32 {
+        self.assert_canary();
+        ksync::lock!(let guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock.
+        unsafe { self.num_mappings_locked(guard.token()) }
+    }
+
+    /// Returns the number of mappings of the VMO while holding the VMO lock.
+    ///
+    /// # Safety
+    ///
+    /// `token` must witness ownership of `self`'s own object lock (not another VMO's).
+    #[inline]
+    pub(super) unsafe fn num_mappings_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+    ) -> u32 {
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
+        // `self.mapping_list_len`.
+        *unsafe { self.mapping_list_len.get(token) }
+    }
+
+    /// Returns true if this VMO is mapped into any `VmAspace` whose `is_user()` returns true.
+    pub fn is_mapped_by_user(&self) -> bool {
+        self.assert_canary();
+        ksync::lock!(let guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.mapping_list`.
+        let tree = unsafe { self.mapping_list.get(guard.token()) };
+        for mapping in tree.iter() {
+            if mapping.aspace().is_user() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns an estimate of the number of unique `VmAspace`s that this object is mapped into.
+    pub fn share_count(&self) -> u32 {
+        self.assert_canary();
+
+        ksync::lock!(let guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.mapping_list_len`.
+        let mapping_list_len = *unsafe { self.mapping_list_len.get(guard.token()) };
+        if mapping_list_len < 2 {
+            return 1;
+        }
+        // SAFETY: `guard` holds `self`'s own object lock.
+        unsafe { self.share_count_many_locked(guard.token(), mapping_list_len) }
+    }
+
+    /// Out-of-line slow path of [`Self::share_count`] for VMOs with `mapping_list_len >= 2`,
+    /// keeping the 512-byte bucket buffer off the stack/SafeStack on the common 0/1-mapping path.
+    ///
+    /// # Safety
+    ///
+    /// `token` must witness ownership of `self`'s own object lock (not another VMO's).
+    #[inline(never)]
+    unsafe fn share_count_many_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+        mapping_list_len: u32,
+    ) -> u32 {
+        // Find the number of unique VmAspaces that we're mapped into.
+        // Use this buffer to hold VmAspace pointers.
+        const ASPACE_BUCKETS: usize = 64;
+        let mut aspaces = [0usize; ASPACE_BUCKETS];
+        let mut num_aspaces: usize = 0; // Unique aspaces we've seen
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
+        // `self.mapping_list`.
+        let tree = unsafe { self.mapping_list.get(token) };
+        // `num_mappings` is the number of mappings we've visited.
+        for (num_mappings, m) in (0_u32..).zip(tree.iter()) {
+            let aspace = RefPtr::as_ptr(m.aspace()).addr();
+            // Simple O(n^2) scan over the seen unique aspaces.
+            let mut found = false;
+            for &seen in aspaces.iter().take(num_aspaces) {
+                if seen == aspace {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if num_aspaces < ASPACE_BUCKETS {
+                    aspaces[num_aspaces] = aspace;
+                    num_aspaces += 1;
+                } else {
+                    core::hint::cold_path();
+                    // Maxed out the buffer (`num_aspaces == ASPACE_BUCKETS`, so at least
+                    // `ASPACE_BUCKETS` mappings have already been visited). Estimate the remaining
+                    // number of aspaces.
+                    let visited = num_mappings.max(ASPACE_BUCKETS as u32) as u64;
+                    num_aspaces +=
+                        // The number of mappings we haven't visited yet
+                        (mapping_list_len.saturating_sub(num_mappings) as u64
+                            // Scaled down by the ratio of unique aspaces we've seen so far.
+                            * (ASPACE_BUCKETS as u64)
+                            / visited) as usize;
+                    break;
+                }
+            }
+        }
+        let num_aspaces = num_aspaces as u32;
+        debug_assert!(
+            num_aspaces <= mapping_list_len,
+            "num_aspaces {} should be <= mapping_list_len {}",
+            num_aspaces,
+            mapping_list_len,
+        );
+
+        // Note: This could be cached while the set of mappings doesn't change, or updated when
+        // adding/removing a mapping in an aspace not yet seen.
+        num_aspaces
+    }
+
+    /// If this VMO has any mappings, returns the maximal `(min_offset, max_offset)` range spanning
+    /// all the mappings.
+    pub fn get_maximal_mapped_range(&self) -> Option<(u64, u64)> {
+        self.assert_canary();
+
+        ksync::lock!(let guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.mapping_list_len`.
+        if *unsafe { self.mapping_list_len.get(guard.token()) } == 0 {
+            core::hint::cold_path();
+            return None;
+        }
+
+        // SAFETY: `guard` holds `self`'s own object lock guarding `self.mapping_list`.
+        let tree = unsafe { self.mapping_list.get(guard.token()) };
+        Some(tree.mapped_range().expect("non-empty mapping_list walk must visit root"))
+    }
+
+    /// Applies the specified operation to all mappings in `[offset, offset + len)`. The provided
+    /// `offset` and `len` must both be page aligned and `len` must be non-zero.
+    ///
+    /// This does not assert the canary of `self`: the caller is expected to have asserted it.
+    ///
+    /// # Safety
+    ///
+    /// - `token` must witness ownership of `self`'s own object lock (not another VMO's).
+    /// - `len != 0`, `offset` and `len` are page aligned, and `offset + len` does not overflow.
+    /// - The caller must uphold the `# Safety` contract of the corresponding `VmMapping` operation
+    ///   (`aspace_unmap_locked_object` for `Unmap`/`UnmapZeroPage`/`UnmapAndHarvest`, or
+    ///   `aspace_remove_write_locked_object` for `RemoveWrite`) for every mapping of `self`
+    ///   intersecting `[offset, offset + len)`.
+    /// - For `RangeChange::UnmapZeroPage`, any mapping of `[offset, offset + len)` of
+    ///   `self` only maps the shared zero page.
+    // Kept out of line so that the mapping walk does not grow the stack frame of
+    // `VmObjectPaged::range_change_update_locked`, which calls itself for each reference child.
+    #[inline(never)]
+    pub(super) unsafe fn range_change_update_mappings_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+        offset: u64,
+        len: u64,
+        change: RangeChange<'_>,
+    ) {
+        self.lock_ref().raw_mutex().assert_held();
+        debug_assert!(len != 0);
+        debug_assert!(page::is_page_rounded(offset as usize));
+        debug_assert!(page::is_page_rounded(len as usize));
+
+        let last_offset = offset + len;
+
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
+        // `self.mapping_list`.
+        let tree = unsafe { self.mapping_list.get(token) };
+        tree.walk(
+            move |state| {
+                // If maximum offset of the subtree is below the start of our range, skip it.
+                if state.max_offset <= offset {
+                    return SubtreeAction::Skip;
+                }
+                // If the minimum offset of the subtree is above the end of our range then we are
+                // done.
+                if last_offset <= state.min_offset {
+                    return SubtreeAction::Stop;
+                }
+                // Otherwise descend into the subtree.
+                SubtreeAction::Descend
+            },
+            move |state, items| {
+                // Before even iterating this leaf node check if anything is in range.
+                if state.max_offset <= offset {
+                    return LeafAction::Continue;
+                }
+                if last_offset <= state.min_offset {
+                    return LeafAction::Stop;
+                }
+                // Node might be a viable candidate, perform the range update. Each mapping will
+                // itself check for the precise intersection, if any, first and so it would be
+                // duplicate work to precisely check for overlap here.
+                match change {
+                    RangeChange::Unmap | RangeChange::UnmapAndHarvest => {
+                        let harvest = matches!(change, RangeChange::UnmapAndHarvest);
+                        for m in items {
+                            // SAFETY: Forwarded from `# Safety`; `m` is in `self`'s mapping list,
+                            // `offset` and `len` are page aligned, and `token` witnesses `self`'s
+                            // object lock. `harvest` is only set for `UnmapAndHarvest`, and then
+                            // any mapped pages in the range are valid PMM-managed `VmPage`s
+                            // eligible for `PageQueues::mark_accessed`.
+                            unsafe {
+                                m.aspace_unmap_locked_object(token, offset, len, harvest);
+                            }
+                        }
+                    }
+                    RangeChange::UnmapZeroPage(fault) => {
+                        for m in items {
+                            // In the case of unmapping known instances of the zero page check if
+                            // this range intersects with an in progress fault. If it does we can
+                            // skip the unmap with the knowledge that the mapping will be updated
+                            // later. This is safe since the zero page is, by definition, only
+                            // mapped read only, and is never modified so delaying the update of
+                            // the mapping cannot cause either any users to see incorrect data, or
+                            // users to be able to modify an old mapping.
+                            if fault.skip_unmap(m, offset, len) {
+                                m.debug_assert_unmap_skipped_locked_object(token);
+                                continue;
+                            }
+                            // SAFETY: Forwarded from `# Safety`; `m` is in `self`'s mapping list,
+                            // `offset` and `len` are page aligned, and `token` witnesses `self`'s
+                            // object lock.
+                            unsafe {
+                                m.aspace_unmap_locked_object(token, offset, len, false);
+                            }
+                        }
+                    }
+                    RangeChange::RemoveWrite => {
+                        for m in items {
+                            // SAFETY: Forwarded from `# Safety`; `m` is in `self`'s mapping list,
+                            // `offset` and `len` are page aligned, `token` witnesses `self`'s
+                            // object lock, and write permission may be removed from the range.
+                            unsafe {
+                                m.aspace_remove_write_locked_object(token, offset, len);
+                            }
+                        }
+                    }
+                    RangeChange::DebugUnpin => {
+                        core::hint::cold_path();
+                        for m in items {
+                            m.aspace_debug_unpin_locked_object(token, offset, len);
+                        }
+                    }
+                }
+                LeafAction::Continue
+            },
+        );
+    }
+
+    /// Performs the requested cache op against a physical address range. The requested physical
+    /// range must be accessible via the physmap.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - Architectural CPU and cache feature initialization has completed (guaranteed for any live
+    ///   physmap-backed VMO after early boot).
+    /// - `[pa, pa + len)` is a valid, mapped, physmap-accessible physical memory range (`len > 0`,
+    ///   `is_physmap_phys_addr(pa)`) whose outward physmap range aligned to the architectural cache
+    ///   line size (and for `CacheOpType::Invalidate`, the architectural cache writeback granule,
+    ///   e.g. `CTR_EL0.CWG` up to 2 KiB on arm64) does not wrap around `usize` and remains mapped
+    ///   in the kernel physmap for the duration of the call.
+    /// - Performing `op` on that range is sound (in particular, `CacheOpType::Invalidate` may
+    ///   discard dirty data across the entire outward cache writeback granule covering
+    ///   `[pa, pa + len)`, so no concurrent Rust accesses or uncleaned kernel writes may share any
+    ///   cache line in that granule).
+    pub(super) unsafe fn cache_op_phys(
+        pa: PAddr,
+        len: u64,
+        op: CacheOpType,
+        cm: &mut ArchVmICacheConsistencyManager,
+    ) {
+        debug_assert!(is_physmap_phys_addr(pa));
+        debug_assert!(len > 0);
+        let len = usize::try_from(len).expect("cache_op_phys len exceeds usize::MAX");
+
+        let va: *const u8 = paddr_to_physmap_ptr(pa);
+
+        match op {
+            CacheOpType::Invalidate => {
+                // SAFETY: Per `# Safety`, early feature init has completed, the outward cache
+                // writeback granule covering `[va, va + len)` does not wrap and remains mapped in
+                // the kernel physmap, and discarding dirty data in that granule is sound.
+                unsafe {
+                    arch_ops::invalidate_cache_range(va, len);
+                }
+            }
+            CacheOpType::Clean => {
+                // SAFETY: Per `# Safety`, early feature init has completed, and the outward
+                // cache-line-aligned range covering `[va, va + len)` does not wrap and remains
+                // mapped in the kernel physmap.
+                unsafe {
+                    arch_ops::clean_cache_range(va, len);
+                }
+            }
+            CacheOpType::CleanInvalidate => {
+                // SAFETY: Per `# Safety`, early feature init has completed, and the outward
+                // cache-line-aligned range covering `[va, va + len)` does not wrap and remains
+                // mapped in the kernel physmap.
+                unsafe {
+                    arch_ops::clean_invalidate_cache_range(va, len);
+                }
+            }
+            CacheOpType::Sync => {
+                // SAFETY: Per `# Safety`, early feature init has completed, and the outward
+                // cache-line-aligned range covering `[va, va + len)` does not wrap and remains
+                // mapped in the kernel physmap.
+                unsafe {
+                    cm.sync_addr(va, len);
+                }
+            }
+        }
+    }
+}
+
+macro_rules! dispatch_vmo_interface {
+    ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
+        if let Some(paged) = $self.as_paged() {
+            paged.$method($($arg),*)
+        } else {
+            core::hint::cold_path();
+            // SAFETY: `self.as_paged()` returned `None`, so `!self.is_paged()`.
+            unsafe { $self.as_physical_unchecked() }.$method($($arg),*)
+        }
+    };
+}
+
+macro_rules! dispatch_vmo_paged_only {
+    ($self:expr, $method:ident ( $($arg:expr),* $(,)? ), $default:expr) => {
+        if let Some(paged) = $self.as_paged() {
+            paged.$method($($arg),*)
+        } else {
+            core::hint::cold_path();
+            $default
+        }
+    };
+}
+
+// SAFETY: `VmObject` only delegates every `VmObjectInterface` method to the enclosing
+// `VmObjectPaged` or `VmObjectPhysical` (or returns `VmObjectPhysical`'s exact default on the
+// `!is_paged()` path), upholding every contract on `VmObjectInterface`.
+unsafe impl sealed::Sealed for VmObject {}
+
+impl VmObjectInterface for VmObject {
+    #[inline]
+    fn vmo(&self) -> &VmObject {
+        self
+    }
+
+    #[inline]
+    fn lock_ref(&self) -> &VmObjectMutex {
+        dispatch_vmo_interface!(self, lock_ref())
+    }
+
+    #[inline]
+    unsafe fn size_locked(&self, token: &LockToken<'_, VmObjectLockClass>) -> u64 {
+        if let Some(paged) = self.as_paged() {
+            // SAFETY: Forwarded from `# Safety`; `token` witnesses ownership of `self`'s own VMO
+            // lock.
+            unsafe { paged.size_locked(token) }
+        } else {
+            core::hint::cold_path();
+            // SAFETY: `self.as_paged()` returned `None`, so `!self.is_paged()`, and `token`
+            // witnesses ownership of `self`'s own VMO lock per `# Safety`.
+            unsafe { self.as_physical_unchecked().size_locked(token) }
+        }
+    }
+
+    #[inline]
+    fn size(&self) -> u64 {
+        dispatch_vmo_interface!(self, size())
+    }
+
+    #[inline]
+    fn is_resizable(&self) -> bool {
+        dispatch_vmo_paged_only!(self, is_resizable(), false)
+    }
+
+    #[inline]
+    fn is_discardable(&self) -> bool {
+        dispatch_vmo_paged_only!(self, is_discardable(), false)
+    }
+
+    #[inline]
+    fn is_contiguous(&self) -> bool {
+        dispatch_vmo_paged_only!(self, is_contiguous(), true)
+    }
+
+    #[inline]
+    fn is_stream_compatible(&self) -> bool {
+        dispatch_vmo_paged_only!(self, is_stream_compatible(), false)
+    }
+
+    #[inline]
+    fn is_user_pager_backed(&self) -> bool {
+        dispatch_vmo_paged_only!(self, is_user_pager_backed(), false)
+    }
+
+    #[inline]
+    fn is_dirty_tracked(&self) -> bool {
+        dispatch_vmo_paged_only!(self, is_dirty_tracked(), false)
+    }
+
+    #[inline]
+    fn resize(&self, size: u64) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, resize(size), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn commit_range(&self, offset: u64, len: u64) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, commit_range(offset, len), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn commit_range_pinned(&self, offset: u64, len: u64, write: bool) -> Result<(), Status> {
+        dispatch_vmo_interface!(self, commit_range_pinned(offset, len, write))
+    }
+
+    #[inline]
+    fn prefetch_range(&self, offset: u64, len: u64) -> Result<(), Status> {
+        dispatch_vmo_interface!(self, prefetch_range(offset, len))
+    }
+
+    #[inline]
+    fn decommit_range(&self, offset: u64, len: u64) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, decommit_range(offset, len), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn zero_range(&self, offset: u64, len: u64) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, zero_range(offset, len), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn zero_range_untracked(&self, offset: u64, len: u64) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(
+            self,
+            zero_range_untracked(offset, len),
+            Err(Status::NOT_SUPPORTED)
+        )
+    }
+
+    #[inline]
+    fn unpin(&self, offset: u64, len: u64) {
+        dispatch_vmo_paged_only!(self, unpin(offset, len), ())
+    }
+
+    #[inline]
+    fn debug_is_range_pinned(&self, offset: u64, len: u64) -> bool {
+        dispatch_vmo_paged_only!(self, debug_is_range_pinned(offset, len), true)
+    }
+
+    #[inline]
+    fn try_lock_range(&self, offset: u64, len: u64) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, try_lock_range(offset, len), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn lock_range(&self, offset: u64, len: u64) -> Result<zx_vmo_lock_state_t, Status> {
+        dispatch_vmo_paged_only!(self, lock_range(offset, len), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn unlock_range(&self, offset: u64, len: u64) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, unlock_range(offset, len), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn read<'a>(
+        &self,
+        offset: u64,
+        data: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], Status> {
+        dispatch_vmo_paged_only!(self, read(offset, data), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, write(offset, data), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    unsafe fn read_user_bytes(
+        &self,
+        buffer: UserOutPtr<u8>,
+        offset: u64,
+        size: usize,
+        options: VmObjectReadWriteOptions,
+    ) -> (Result<(), Status>, usize) {
+        if let Some(paged) = self.as_paged() {
+            // SAFETY: Forwarded from `# Safety`.
+            unsafe { paged.read_user_bytes(buffer, offset, size, options) }
+        } else {
+            core::hint::cold_path();
+            (Err(Status::NOT_SUPPORTED), 0)
+        }
+    }
+
+    #[inline]
+    unsafe fn write_user_bytes(
+        &self,
+        buffer: UserInPtr<u8>,
+        offset: u64,
+        size: usize,
+        options: VmObjectReadWriteOptions,
+        on_bytes_transferred: Option<&mut dyn FnMut(u64, usize)>,
+    ) -> (Result<(), Status>, usize) {
+        if let Some(paged) = self.as_paged() {
+            // SAFETY: Forwarded from `# Safety`.
+            unsafe { paged.write_user_bytes(buffer, offset, size, options, on_bytes_transferred) }
+        } else {
+            core::hint::cold_path();
+            (Err(Status::NOT_SUPPORTED), 0)
+        }
+    }
+
+    #[inline]
+    fn lookup_pages(
+        &self,
+        offset: u64,
+        len: u64,
+        lookup_fn: &mut dyn FnMut(u64, PAddr) -> Status,
+    ) -> Result<(), Status> {
+        dispatch_vmo_interface!(self, lookup_pages(offset, len, lookup_fn))
+    }
+
+    #[inline]
+    fn lookup_contiguous(&self, offset: u64, len: u64) -> Result<PAddr, Status> {
+        dispatch_vmo_interface!(self, lookup_contiguous(offset, len))
+    }
+
+    #[inline]
+    fn take_pages(
+        &self,
+        offset: u64,
+        len: u64,
+        pages: Pin<&mut VmPageSpliceList>,
+    ) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, take_pages(offset, len, pages), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn supply_pages(
+        &self,
+        offset: u64,
+        len: u64,
+        pages: Pin<&mut VmPageSpliceList>,
+        options: SupplyOptions,
+    ) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(
+            self,
+            supply_pages(offset, len, pages, options),
+            Err(Status::NOT_SUPPORTED)
+        )
+    }
+
+    #[inline]
+    fn fail_page_requests(
+        &self,
+        offset: u64,
+        len: u64,
+        error_status: Status,
+    ) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(
+            self,
+            fail_page_requests(offset, len, error_status),
+            Err(Status::NOT_SUPPORTED)
+        )
+    }
+
+    #[inline]
+    fn dirty_pages(&self, offset: u64, len: u64) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, dirty_pages(offset, len), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn enumerate_dirty_ranges_raw(
+        &self,
+        offset: u64,
+        len: u64,
+        dirty_range_fn: &mut dyn FnMut(u64, u64, bool) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(
+            self,
+            enumerate_dirty_ranges_raw(offset, len, dirty_range_fn),
+            Err(Status::NOT_SUPPORTED)
+        )
+    }
+
+    #[inline]
+    fn query_pager_vmo_stats(&self, reset: bool) -> Result<zx_pager_vmo_stats_t, Status> {
+        dispatch_vmo_paged_only!(self, query_pager_vmo_stats(reset), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn writeback_begin(&self, offset: u64, len: u64, is_zero_range: bool) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(
+            self,
+            writeback_begin(offset, len, is_zero_range),
+            Err(Status::NOT_SUPPORTED)
+        )
+    }
+
+    #[inline]
+    fn writeback_end(&self, offset: u64, len: u64) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, writeback_end(offset, len), Err(Status::NOT_SUPPORTED))
+    }
+
+    #[inline]
+    fn hint_range(&self, offset: u64, len: u64, hint: EvictionHint) -> Result<(), Status> {
+        dispatch_vmo_paged_only!(self, hint_range(offset, len, hint), Ok(()))
+    }
+
+    #[inline]
+    fn commit_high_priority_pages(&self, offset: u64, len: u64) {
+        dispatch_vmo_paged_only!(self, commit_high_priority_pages(offset, len), ())
+    }
+
+    #[inline]
+    fn set_user_stream_size(&self, ssm: Option<RefPtr<StreamSizeManager>>) {
+        dispatch_vmo_paged_only!(self, set_user_stream_size(ssm), ())
+    }
+
+    #[inline]
+    fn parent_user_id(&self) -> u64 {
+        dispatch_vmo_interface!(self, parent_user_id())
+    }
+
+    #[inline]
+    fn debug_lookup_depth(&self) -> u32 {
+        dispatch_vmo_paged_only!(self, debug_lookup_depth(), 0)
+    }
+
+    #[inline]
+    fn dump(&self, depth: u32, verbose: bool) {
+        dispatch_vmo_interface!(self, dump(depth, verbose))
+    }
+
+    #[inline]
+    unsafe fn cache_op(&self, offset: u64, len: u64, op: CacheOpType) -> Result<(), Status> {
+        if let Some(paged) = self.as_paged() {
+            // SAFETY: Forwarded from `# Safety`.
+            unsafe { paged.cache_op(offset, len, op) }
+        } else {
+            core::hint::cold_path();
+            Err(Status::NOT_SUPPORTED)
+        }
+    }
+
+    #[inline]
+    unsafe fn set_mapping_cache_policy(&self, cache_policy: CachePolicy) -> Result<(), Status> {
+        if let Some(paged) = self.as_paged() {
+            // SAFETY: Forwarded from caller.
+            unsafe { paged.set_mapping_cache_policy(cache_policy) }
+        } else {
+            core::hint::cold_path();
+            // SAFETY: `self.as_paged()` returned `None`, so `!self.is_paged()`, and the
+            // `set_mapping_cache_policy` safety contract is forwarded from the caller.
+            unsafe { self.as_physical_unchecked().set_mapping_cache_policy(cache_policy) }
+        }
+    }
+
+    #[inline]
+    fn create_clone(
+        &self,
+        resizable: Resizability,
+        snapshot_type: SnapshotType,
+        offset: u64,
+        size: u64,
+        copy_name: bool,
+    ) -> Result<RefPtr<VmObject>, Status> {
+        dispatch_vmo_paged_only!(
+            self,
+            create_clone(resizable, snapshot_type, offset, size, copy_name),
+            Err(Status::NOT_SUPPORTED)
+        )
+    }
+
+    #[inline]
+    fn create_child_slice(
+        &self,
+        offset: u64,
+        size: u64,
+        copy_name: bool,
+    ) -> Result<RefPtr<VmObject>, Status> {
+        dispatch_vmo_interface!(self, create_child_slice(offset, size, copy_name))
+    }
+
+    #[inline]
+    fn create_child_reference(
+        &self,
+        resizable: Resizability,
+        offset: u64,
+        size: u64,
+        copy_name: bool,
+    ) -> Result<(RefPtr<VmObject>, bool), Status> {
+        dispatch_vmo_paged_only!(
+            self,
+            create_child_reference(resizable, offset, size, copy_name),
+            Err(Status::NOT_SUPPORTED)
+        )
+    }
+
+    #[inline]
+    fn child_type(&self) -> ChildType {
+        dispatch_vmo_interface!(self, child_type())
+    }
+
+    #[inline]
+    fn heap_allocation_bytes(&self) -> usize {
+        dispatch_vmo_paged_only!(self, heap_allocation_bytes(), 0)
+    }
+
+    #[inline]
+    fn reclamation_event_count(&self) -> u64 {
+        dispatch_vmo_paged_only!(self, reclamation_event_count(), 0)
+    }
+
+    #[inline]
+    unsafe fn get_page(
+        &self,
+        offset: u64,
+        pf_flags: u32,
+        page_request: Option<Pin<&MultiPageRequest>>,
+    ) -> Result<(VmPagePtr, PAddr), Status> {
+        // SAFETY: Forwarded from caller.
+        unsafe {
+            dispatch_vmo_paged_only!(
+                self,
+                get_page(offset, pf_flags, page_request),
+                Err(Status::NOT_SUPPORTED)
+            )
+        }
+    }
+
+    #[inline]
+    fn get_page_blocking(&self, offset: u64, pf_flags: u32) -> Result<(VmPagePtr, PAddr), Status> {
+        dispatch_vmo_paged_only!(
+            self,
+            get_page_blocking(offset, pf_flags),
+            Err(Status::NOT_SUPPORTED)
+        )
+    }
+
+    #[inline]
+    fn detach_source(&self) {
+        dispatch_vmo_paged_only!(self, detach_source(), ())
+    }
+
+    #[inline]
+    fn get_page_source_koid(&self) -> Option<zx_koid_t> {
+        dispatch_vmo_paged_only!(self, get_page_source_koid(), None)
+    }
+
+    #[inline]
+    fn get_attributed_memory_in_range(&self, offset: u64, len: u64) -> AttributionCounts {
+        dispatch_vmo_paged_only!(
+            self,
+            get_attributed_memory_in_range(offset, len),
+            AttributionCounts::zero()
+        )
+    }
+
+    #[inline]
+    fn get_attributed_memory_in_reference_owner(&self) -> AttributionCounts {
+        dispatch_vmo_paged_only!(
+            self,
+            get_attributed_memory_in_reference_owner(),
+            AttributionCounts::zero()
+        )
+    }
+
+    #[inline]
+    fn get_attributed_memory(&self) -> AttributionCounts {
+        dispatch_vmo_paged_only!(self, get_attributed_memory(), AttributionCounts::zero())
+    }
+}
+
+/// Kernel console `vm_object` command implementation.
+#[cfg(console_enabled)]
+mod console {
+    use super::VmObjectInterface;
+    use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
+    use core::ffi::c_int;
+    use kprint::kprintln;
+    use zx_status::Status;
+
+    // TODO(https://fxbug.dev/408878701): add option to dump by koid.
+    /// Console command handler for `k vm_object`.
+    ///
+    /// # Safety
+    ///
+    /// - If `argc > 0` and `argv` is non-null, `argv` must be properly aligned for `CmdArgs`,
+    ///   point to a single allocation of at least `argc` initialized `CmdArgs` entries whose total
+    ///   size `(argc as usize) * size_of::<CmdArgs>() <= isize::MAX`, and `argv[..argc]` must not
+    ///   be mutated for the duration of the call.
+    /// - For the `dump` and `dump_pages` subcommands, `argv[2].arg_uint` must be the properly
+    ///   aligned address of a live `VmObject` (aligned for its concrete enclosing subtype) whose
+    ///   enclosing allocation provenance was exposed at construction and that remains live for the
+    ///   duration of the call.
+    unsafe extern "C" fn cmd_vm_object(argc: c_int, argv: *const CmdArgs, _flags: u32) -> c_int {
+        if argc <= 0 || argv.is_null() {
+            return Status::INTERNAL.into_raw();
+        }
+        // SAFETY: Caller guarantees `argv` is non-null, properly aligned, and points to a single
+        // immutable allocation of `argc` initialized `CmdArgs` entries whose byte length does not
+        // exceed `isize::MAX`.
+        let args = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
+        let cmd_name = args[0].as_str();
+        let usage_msg = || -> c_int {
+            kprintln!("usage:");
+            kprintln!("{:s} dump <address>", cmd_name);
+            kprintln!("{:s} dump_pages <address>", cmd_name);
+            Status::INTERNAL.into_raw()
+        };
+
+        if args.len() < 2 {
+            kprintln!("not enough arguments");
+            return usage_msg();
+        }
+
+        let subcmd = args[1].as_str();
+        if subcmd == "dump" {
+            if args.len() < 3 {
+                kprintln!("not enough arguments");
+                return usage_msg();
+            }
+
+            let o =
+                core::ptr::with_exposed_provenance::<super::VmObject>(args[2].arg_uint as usize);
+
+            if o.is_null() || !o.is_aligned() {
+                kprintln!("invalid address");
+                return usage_msg();
+            }
+
+            // SAFETY: `o` is non-null and aligned (checked above), and the caller of
+            // `cmd_vm_object` guarantees it is the address of a live `VmObject` (see `# Safety`).
+            unsafe { (*o).dump(0, false) };
+        } else if subcmd == "dump_pages" {
+            if args.len() < 3 {
+                kprintln!("not enough arguments");
+                return usage_msg();
+            }
+
+            let o =
+                core::ptr::with_exposed_provenance::<super::VmObject>(args[2].arg_uint as usize);
+
+            if o.is_null() || !o.is_aligned() {
+                kprintln!("invalid address");
+                return usage_msg();
+            }
+
+            // SAFETY: `o` is non-null and aligned (checked above), and the caller of
+            // `cmd_vm_object` guarantees it is the address of a live `VmObject` (see `# Safety`).
+            unsafe { (*o).dump(0, true) };
+        } else {
+            kprintln!("unknown command");
+            return usage_msg();
+        }
+
+        zx_status::sys::ZX_OK
+    }
+
+    static_command!(
+        VM_OBJECT,
+        c"vm_object".as_ptr(),
+        c"vm object debug commands".as_ptr(),
+        cmd_vm_object,
+        CMD_AVAIL_NORMAL
+    );
+}
+
+impl VmObject {
+    /// Returns a pointer to `vmo`'s embedded [`DeferredDeleteNode`].
+    ///
+    /// # Safety
+    ///
+    /// `vmo` must point to a valid, live `VmObject` base subobject.
+    #[inline]
+    pub(crate) unsafe fn delete_node_raw(vmo: NonNull<Self>) -> NonNull<DeferredDeleteNode> {
+        // SAFETY: Caller guarantees `vmo` points to a valid, live `VmObject`, so its embedded
+        // `delete_node` field is in-bounds and non-null.
+        unsafe { NonNull::new_unchecked(&raw mut (*vmo.as_ptr()).delete_node) }
+    }
+
+    /// Destroys and frees the enclosing `VmObjectPaged` or `VmObjectPhysical` after `vmo` has been
+    /// unlinked from the deferred deletion queue.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure:
+    ///
+    /// - `vmo` points to the offset-0 `VmObject` base subobject of a live, initialized
+    ///   heap-allocated `VmObjectPaged` or `VmObjectPhysical` (allocated via `allocate_exposed`)
+    ///   whose final strong reference count has reached zero and whose embedded
+    ///   [`DeferredDeleteNode`] is unqueued.
+    /// - Any concurrent accesses prior to subtype destructor unlinking (such as `ALL_VMOS`
+    ///   enumeration, `VmCowPages` backlink queries, or sibling `ChildListLock` updates) use only
+    ///   shared references and synchronized interior-mutable fields without mutating immutable
+    ///   fields (`options`, `canary`, `VmObjectPaged` immutable fields/padding, or
+    ///   `VmObjectPhysical` immutable `size`, `base`, `is_slice`, `parent_user_id`, and padding)
+    ///   or calling `AddRef`.
+    /// - The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread`
+    ///   / `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), with
+    ///   interrupts enabled (once the scheduler is active on the calling CPU), no spinlocks,
+    ///   `ChainLockTransaction`, or locks conflicting with `vmo`'s destructor held, and no
+    ///   aliasing Rust references to any installed `DeferredDeleteScope` on the calling thread
+    ///   (because concrete subtype destructors may drop parent `RefPtr`s and transitively enqueue
+    ///   deferred deletions).
+    /// - Ownership is consumed: `vmo` must not be used after this call.
+    #[inline]
+    pub(crate) unsafe fn destroy_deferred(vmo: NonNull<Self>) {
+        // SAFETY: Caller guarantees `vmo` is uniquely owned (`refcount == 0`), unqueued, and
+        // points to a live, initialized `VmObject` base subobject with no concurrent access
+        // mutating `options`. The short-lived shared borrow ends before subtype teardown begins.
+        let is_paged = unsafe { vmo.as_ref().is_paged() };
+        if is_paged {
+            let paged = NonNull::<VmObjectPaged>::with_exposed_provenance(vmo.addr());
+            // SAFETY: `is_paged` is true, so by `# Safety` `paged` points to the enclosing live,
+            // initialized `VmObjectPaged` whose last strong reference was dropped, whose
+            // `delete_node` is unqueued, and whose full enclosing read/write/dealloc allocation
+            // provenance was exposed via `allocate_exposed` and recovered above. By `# Safety`, any
+            // concurrent accesses prior to destructor unlinking use only shared references and
+            // synchronized interior-mutable fields without mutating immutable fields
+            // (`vmo.options`, `vmo.canary`, `cow_pages`, `cow_range`, padding) or calling `AddRef`;
+            // caller also upholds the initialized-`Thread`, `!blocking_disallowed()`,
+            // unaliased-`DeferredDeleteScope`, interrupt, lock, and ownership-consumption
+            // preconditions.
+            unsafe { VmObjectPaged::destroy_deferred(paged) };
+        } else {
+            core::hint::cold_path();
+            let physical = NonNull::<VmObjectPhysical>::with_exposed_provenance(vmo.addr());
+            // SAFETY: `is_paged` is false, so by `# Safety` `physical` points to the enclosing
+            // live, initialized `VmObjectPhysical` allocated via `allocate_exposed` whose last
+            // strong reference was dropped, whose `delete_node` is unqueued, and whose concurrent
+            // accesses prior to unlinking use only shared references and synchronized
+            // interior-mutable fields without mutating immutable fields (`options`, `canary`,
+            // `size`, `base`, `is_slice`, `parent_user_id`, and padding) or calling `AddRef`;
+            // caller also upholds the initialized-`Thread`, `!blocking_disallowed()`,
+            // unaliased-`DeferredDeleteScope`, interrupt, lock, and ownership-consumption
+            // preconditions.
+            unsafe { VmObjectPhysical::destroy_deferred(physical) };
+        }
+    }
+}
+
+impl HasRefCount for VmObject {
+    #[inline]
+    fn ref_count(&self) -> &fbl::RefCounted {
+        &self.ref_count
+    }
+}
+
+// SAFETY: `allocate` always fails (`Err(AllocError)`), so standalone `VmObject`s are never
+// allocated. `VmObject::recycle` enqueues `ptr` onto the current thread's `DeferredDeleteScope`
+// via `deferred_deleter::enqueue_vm_object`, which later dispatches concrete teardown via
+// `VmObject::destroy_deferred` to `VmObjectPaged::destroy_deferred` (when `is_paged()`) or
+// `VmObjectPhysical::destroy_deferred` (otherwise), recovering full enclosing allocation
+// provenance before subtype teardown.
+unsafe impl Recyclable for VmObject {
+    /// Enqueues the `VmObject` whose final reference has been released onto the current thread's
+    /// `DeferredDeleteScope`. Kept out of line so that the (cold) last-reference path does not
+    /// bloat every `RefPtr<VmObject>` release site.
+    ///
+    /// # Safety
+    ///
+    /// See [`Recyclable::recycle`].
+    ///
+    /// # Panics
+    ///
+    /// Panics in all build configurations if called when `blocking_disallowed()` (for example,
+    /// from interrupt context). When no `DeferredDeleteScope` is installed on the calling thread,
+    /// the synchronous fallback drains immediately and requires interrupts enabled (once the
+    /// scheduler is active on the calling CPU) and no spinlocks, `ChainLockTransaction`, or locks
+    /// conflicting with the VMO's destructor held; violating these requirements panics in debug
+    /// builds or may deadlock.
+    #[cold]
+    #[inline(never)]
+    unsafe fn recycle(ptr: NonNull<Self>) {
+        // SAFETY: By `Recyclable::recycle`, `ptr` points to a live, initialized `VmObject` base
+        // subobject whose final strong reference was just released, and `canary` is immutable
+        // while live (so any concurrent zero-refcount list walker only forms shared references).
+        // The short-lived shared borrow ends before enqueuing.
+        unsafe { ptr.as_ref().assert_canary() };
+        // SAFETY: `ptr` points to a valid, live `VmObject`.
+        let node = unsafe { Self::delete_node_raw(ptr) };
+        // SAFETY: By `Recyclable::recycle` and `VmObject`'s type invariants, `ptr` is a valid,
+        // 8-byte-aligned, uniquely owned (`refcount == 0`) offset-0 `VmObject` base-subobject
+        // pointer of a live, initialized heap-allocated `VmObjectPaged` or `VmObjectPhysical`
+        // (`allocate_exposed`) whose concurrent zero-refcount list/backlink walkers use only shared
+        // references and synchronized interior-mutable fields without mutating immutable fields
+        // (`options`, `canary`, `VmObjectPaged` immutable fields/padding, or `VmObjectPhysical`
+        // immutable `size`, `base`, `is_slice`, `parent_user_id`, and padding) or calling `AddRef`,
+        // and `node` is its embedded `UNQUEUED` `DeferredDeleteNode` whose ownership transfers to
+        // the deferred deletion queue. Live `RefPtr<VmObject>` drops run on an initialized `Thread`
+        // (after `construct_first_thread` / `create_idle_thread`), `enqueue_entry` enforces
+        // `!blocking_disallowed()` via a release `assert!`, any active `DeferredDeleteScope` has no
+        // aliasing Rust references (upheld by scope-entry contracts), and no-scope drops run in
+        // drain-safe thread context (interrupts enabled once the scheduler is active and no
+        // spinlocks, `ChainLockTransaction`, or conflicting locks held).
+        unsafe { enqueue_vm_object(ptr, node) };
+    }
+
+    fn allocate(_value: Self) -> Result<NonNull<Self>, AllocError> {
+        Err(AllocError)
+    }
+}
+
+/// Kernel unit tests for `VmObject`.
+#[cfg(ktest)]
+#[unittest::suite(name = "vm_object_tests")]
+mod tests {
+    use super::{
+        ArchVmICacheConsistencyManager, CacheOpType, ChildType, RangeChangeOp, Resizability,
+        SnapshotType, VmObject, VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
+        VmObjectPhysical, VmObjectReadWriteOptions,
+    };
+    use crate::kernel::types::PAddr;
+    use crate::ksync_kernel::CriticalMutexOrderedPolicy;
+    use crate::object::{InitialMutability, VmObjectDispatcher};
+    use crate::user_memory::UserMemory;
+    use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
+    use crate::vm::fault::flag as pf_flag;
+    use crate::vm::pmm::{self, ALLOC_FLAG_ANY};
+    use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_aspace::{Type as AspaceType, VmAspace};
+    use core::mem::{DropGuard, MaybeUninit};
+    use fbl::{HasRefCount, NameArray, RefPtr};
+    use page::SIZE as PAGE_SIZE_USIZE;
+    use unittest::{
+        assert_false, expect_eq, expect_err, expect_false, expect_ge, expect_le, expect_lt,
+        expect_ok, expect_true, unwrap_ok, unwrap_some,
+    };
+    use zx_status::Status;
+    use zx_types::{ZX_MAX_NAME_LEN, ZX_VMO_CHILD_SLICE, ZX_VMO_ZERO_CHILDREN};
+    const PAGE_SIZE: u64 = PAGE_SIZE_USIZE as u64;
+
+    /// Tests native `VmObject` accessors, `downcast_paged`, and `RefPtr::from_ref` lifecycle.
+    #[test]
+    fn vmo_native_fields_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Non-resizable paged VMO: also exercise `as_paged()` and recycling `VmObjectPaged`
+        // through a `RefPtr::from_ref`-derived pointer.
+        let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let paged_from_ref = RefPtr::from_ref(&*paged);
+        expect_eq!(paged.ref_count().ref_count_debug(), 2);
+        drop(paged);
+        expect_eq!(paged_from_ref.ref_count().ref_count_debug(), 1);
+        drop(paged_from_ref);
+
+        let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let vmo = VmObjectPaged::into_vm_object(paged);
+        expect_true!(vmo.is_paged());
+        expect_true!(vmo.as_paged().is_some());
+        expect_eq!(vmo.options(), VmObject::PAGED);
+        vmo.assert_canary();
+        expect_eq!(vmo.user_id(), 0);
+        vmo.set_user_id(0x1234_5678);
+        expect_eq!(vmo.user_id(), 0x1234_5678);
+        expect_eq!(vmo.ref_count().ref_count_debug(), 1);
+        {
+            let cloned = vmo.clone();
+            expect_eq!(vmo.ref_count().ref_count_debug(), 2);
+            drop(cloned);
+        }
+        expect_eq!(vmo.ref_count().ref_count_debug(), 1);
+
+        // Downcast paged VMO back to `RefPtr<VmObjectPaged>` and drop it cleanly.
+        let downcast = unwrap_some!(VmObject::downcast_paged(vmo));
+        expect_eq!(downcast.vmo().user_id(), 0x1234_5678);
+        drop(downcast);
+
+        // Resizable paged VMO: verify `options()` includes both `PAGED` and `RESIZABLE`, and
+        // exercise recycling through a `RefPtr::from_ref`-derived pointer.
+        let resizable =
+            unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, VmObjectPaged::RESIZABLE, PAGE_SIZE));
+        let vmo = VmObjectPaged::into_vm_object(resizable);
+        expect_true!(vmo.is_paged());
+        expect_eq!(vmo.options(), VmObject::PAGED | VmObjectPaged::RESIZABLE);
+        let from_ref = RefPtr::from_ref(&*vmo);
+        expect_eq!(vmo.ref_count().ref_count_debug(), 2);
+        drop(vmo);
+        expect_eq!(from_ref.ref_count().ref_count_debug(), 1);
+        drop(from_ref);
+
+        // Physical VMO: also exercise recycling through a `RefPtr::from_ref`-derived pointer.
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _page_guard = DropGuard::new(vm_page, |page| {
+            // SAFETY: `page` is a valid, exclusively owned, non-loaned PMM page allocated via
+            // `alloc_page` above and not in any page queue (`VmObjectPhysical` does not take PMM
+            // ownership or enqueue the page). `_page_guard` is declared before any
+            // `VmObjectPhysical` created from `pa`, so LIFO drop order guarantees every physical
+            // VMO is dropped before `page` is freed, even on early return.
+            unsafe { pmm::free_page(page) };
+        });
+        let physical = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let physical_from_ref = RefPtr::from_ref(&*physical);
+        expect_eq!(physical.ref_count().ref_count_debug(), 2);
+        drop(physical);
+        expect_eq!(physical_from_ref.ref_count().ref_count_debug(), 1);
+        drop(physical_from_ref);
+
+        let physical = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let vmo = VmObjectPhysical::into_vm_object(physical);
+        expect_false!(vmo.is_paged());
+        expect_eq!(vmo.options(), 0);
+        vmo.assert_canary();
+        expect_eq!(vmo.user_id(), 0);
+        vmo.set_user_id(0x9abc_def0);
+        expect_eq!(vmo.user_id(), 0x9abc_def0);
+        expect_eq!(vmo.ref_count().ref_count_debug(), 1);
+        expect_true!(vmo.as_physical().is_some());
+        expect_true!(VmObject::downcast_paged(vmo).is_none());
+    }
+
+    /// Tests rounding sizes to page boundaries without overflowing.
+    #[test]
+    fn test_round_size() {
+        expect_eq!(unwrap_ok!(VmObject::round_size(0)), 0);
+        expect_eq!(unwrap_ok!(VmObject::round_size(1)), PAGE_SIZE);
+        expect_eq!(unwrap_ok!(VmObject::round_size(PAGE_SIZE)), PAGE_SIZE);
+        expect_eq!(unwrap_ok!(VmObject::round_size(PAGE_SIZE + 1)), 2 * PAGE_SIZE);
+        expect_true!(VmObject::round_size(u64::MAX).is_err());
+    }
+
+    /// Tests querying size under the VMO object lock via `VmObjectInterface`.
+    #[test]
+    fn vmo_object_lock_size_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let vmo = VmObjectPaged::into_vm_object(paged);
+        ksync::lock!(let guard = vmo.lock());
+        // SAFETY: `guard` holds `vmo`'s own VMO lock.
+        expect_eq!(unsafe { vmo.size_locked(guard.token()) }, PAGE_SIZE);
+        let _ = vmo.lock_ref();
+    }
+
+    /// Tests the size, child type and contiguous lookup of a physical VMO via `VmObject`.
+    #[test]
+    fn vmo_object_physical_lock_size_test() {
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _page_guard = DropGuard::new(vm_page, |page| {
+            // SAFETY: `page` was allocated via `alloc_page` above and declared before `vmo`, so
+            // LIFO drop order guarantees `vmo` is dropped before `page` is freed.
+            unsafe { pmm::free_page(page) };
+        });
+        let physical = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let vmo = VmObjectPhysical::into_vm_object(physical);
+        {
+            ksync::lock!(let guard = vmo.lock());
+            // SAFETY: `guard` holds `vmo`'s own VMO lock.
+            expect_eq!(unsafe { vmo.size_locked(guard.token()) }, PAGE_SIZE);
+        }
+        expect_eq!(vmo.size(), PAGE_SIZE);
+        expect_true!(vmo.is_contiguous());
+        expect_eq!(vmo.child_type(), ChildType::NotChild);
+        expect_true!(unwrap_ok!(vmo.lookup_contiguous(0, PAGE_SIZE)) == pa);
+        expect_true!(
+            vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE).err() == Some(Status::OUT_OF_RANGE)
+        );
+    }
+
+    /// Tests `VmObjectPhysical::create` and `create_child_slice` validation and inheritance.
+    #[test]
+    fn vm_object_physical_create_and_slice_test() {
+        // `create` argument validation.
+        expect_err!(VmObjectPhysical::create(PAddr(1), PAGE_SIZE_USIZE), Status::INVALID_ARGS);
+        expect_err!(
+            VmObjectPhysical::create(PAddr(PAGE_SIZE_USIZE), PAGE_SIZE_USIZE + 1),
+            Status::INVALID_ARGS
+        );
+        expect_err!(VmObjectPhysical::create(PAddr(PAGE_SIZE_USIZE), 0), Status::INVALID_ARGS);
+        expect_err!(
+            VmObjectPhysical::create(PAddr(usize::MAX - PAGE_SIZE_USIZE + 1), 2 * PAGE_SIZE_USIZE),
+            Status::INVALID_ARGS
+        );
+
+        // Two-page physical range (never mapped, so physical addresses are never accessed).
+        let base = PAddr(4 * PAGE_SIZE_USIZE);
+        let parent = unwrap_ok!(VmObjectPhysical::create(base, 2 * PAGE_SIZE_USIZE));
+        expect_eq!(parent.vmo().get_mapping_cache_policy(), CachePolicy::Uncached);
+        expect_eq!(parent.child_type(), ChildType::NotChild);
+        expect_eq!(parent.parent_user_id(), 0);
+        parent.vmo().set_user_id(0x4242);
+        expect_ok!(parent.vmo().set_name(&NameArray::from_bytes(b"phys-parent")));
+        // SAFETY: Neither `parent` nor any child slice created from it is ever mapped.
+        expect_ok!(unsafe { parent.set_mapping_cache_policy(CachePolicy::UncachedDevice) });
+
+        // `create_child_slice` argument validation and error precedence: alignment checks precede
+        // `MAX_SIZE` (`OUT_OF_RANGE`), which in turn precedes `in_range` (`INVALID_ARGS`).
+        expect_err!(parent.create_child_slice(1, PAGE_SIZE, false), Status::INVALID_ARGS);
+        expect_err!(parent.create_child_slice(0, 1, false), Status::INVALID_ARGS);
+        expect_err!(
+            parent.create_child_slice(1, VmObject::MAX_SIZE + PAGE_SIZE, false),
+            Status::INVALID_ARGS
+        );
+        expect_err!(
+            parent.create_child_slice(0, VmObject::MAX_SIZE + 1, false),
+            Status::INVALID_ARGS
+        );
+        expect_err!(
+            parent.create_child_slice(0, VmObject::MAX_SIZE + PAGE_SIZE, false),
+            Status::OUT_OF_RANGE
+        );
+        expect_err!(
+            parent.create_child_slice(PAGE_SIZE, 2 * PAGE_SIZE, false),
+            Status::INVALID_ARGS
+        );
+        expect_err!(parent.create_child_slice(3 * PAGE_SIZE, 0, false), Status::INVALID_ARGS);
+        expect_err!(
+            parent.create_child_slice(u64::MAX - PAGE_SIZE + 1, PAGE_SIZE, false),
+            Status::INVALID_ARGS
+        );
+
+        // Non-zero offset slice with `copy_name = true` inherits cache policy, name, and user_id.
+        let slice = unwrap_ok!(parent.create_child_slice(PAGE_SIZE, PAGE_SIZE, true));
+        expect_false!(slice.is_paged());
+        expect_eq!(slice.size(), PAGE_SIZE);
+        expect_eq!(slice.child_type(), ChildType::Slice);
+        expect_eq!(slice.parent_user_id(), 0x4242);
+        expect_eq!(slice.get_mapping_cache_policy(), CachePolicy::UncachedDevice);
+        expect_eq!(parent.vmo().num_children(), 1);
+        expect_true!(
+            unwrap_ok!(slice.lookup_contiguous(0, PAGE_SIZE)) == PAddr(base.0 + PAGE_SIZE_USIZE)
+        );
+        expect_true!(slice.get_name().as_bytes() == b"phys-parent");
+
+        // Neither parent (has child) nor slice (has parent) may change cache policy.
+        // SAFETY: Neither VMO is ever mapped; per `set_mapping_cache_policy`'s contract both calls
+        // fail with `BAD_STATE` without modifying the cache policy.
+        expect_err!(
+            unsafe { parent.set_mapping_cache_policy(CachePolicy::Uncached) },
+            Status::BAD_STATE
+        );
+        // SAFETY: Neither VMO is ever mapped; per `set_mapping_cache_policy`'s contract both calls
+        // fail with `BAD_STATE` without modifying the cache policy.
+        expect_err!(
+            unsafe { slice.set_mapping_cache_policy(CachePolicy::Uncached) },
+            Status::BAD_STATE
+        );
+
+        // Zero-length slice with `copy_name = false` leaves name empty.
+        let empty_slice = unwrap_ok!(parent.create_child_slice(2 * PAGE_SIZE, 0, false));
+        expect_eq!(empty_slice.size(), 0);
+        expect_eq!(empty_slice.child_type(), ChildType::Slice);
+        expect_eq!(parent.vmo().num_children(), 2);
+        expect_true!(empty_slice.get_name() == NameArray::EMPTY);
+
+        drop(empty_slice);
+        drop(slice);
+        expect_eq!(parent.vmo().num_children(), 0);
+        // Once all children are dropped, `parent` may change its cache policy again.
+        // SAFETY: `parent` is never mapped.
+        expect_ok!(unsafe { parent.set_mapping_cache_policy(CachePolicy::Uncached) });
+        expect_eq!(parent.vmo().get_mapping_cache_policy(), CachePolicy::Uncached);
+
+        // Top-of-address-space VMO (`base + size == 2^64`) and a zero-length slice at
+        // `offset == size` exercise wrapping child-base calculation without overflow.
+        let top = unwrap_ok!(VmObjectPhysical::create(
+            PAddr(usize::MAX - PAGE_SIZE_USIZE + 1),
+            PAGE_SIZE_USIZE
+        ));
+        let top_empty_slice = unwrap_ok!(top.create_child_slice(PAGE_SIZE, 0, false));
+        expect_eq!(top_empty_slice.size(), 0);
+        expect_eq!(top_empty_slice.child_type(), ChildType::Slice);
+        expect_err!(top_empty_slice.lookup_contiguous(0, PAGE_SIZE), Status::OUT_OF_RANGE);
+        drop(top_empty_slice);
+        drop(top);
+    }
+
+    /// Tests downcasting and recycling `RefPtr<VmObject>` created via `RefPtr::from_ref`.
+    #[test]
+    fn vmo_from_ref_downcast_and_recycle_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Paged VMO: form a `RefPtr<VmObject>` from `&VmObject`, map it and exercise commit and
+        // decommit across `VmObject::range_change_update_mappings_locked`, drop the original, then
+        // downcast.
+        let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let from_ref_paged = fbl::RefPtr::from_ref(paged.vmo());
+        {
+            let aspace = unwrap_some!(VmAspace::create(
+                AspaceType::User,
+                &const { NameArray::from_bytes(b"vmo_from_ref") }
+            ));
+            let aspace = DropGuard::new(aspace, |aspace| {
+                let _ = aspace.destroy();
+            });
+            let mapping =
+                unwrap_ok!(unwrap_some!(aspace.root_vmar()).create_vm_mapping_no_overwrite(
+                    0,
+                    PAGE_SIZE_USIZE,
+                    0,
+                    0,
+                    fbl::RefPtr::from_ref(paged.vmo()),
+                    0,
+                    ArchMmuFlags { user: true, read: true, ..Default::default() },
+                ));
+            unwrap_ok!(paged.commit_range(0, PAGE_SIZE));
+            unwrap_ok!(paged.decommit_range(0, PAGE_SIZE));
+            unwrap_ok!(mapping.mapping.destroy());
+        }
+        drop(paged);
+        expect_true!(from_ref_paged.as_paged().is_some());
+        expect_true!(from_ref_paged.as_physical().is_none());
+        let downcast = unwrap_some!(VmObject::downcast_paged(from_ref_paged));
+        expect_eq!(downcast.size(), PAGE_SIZE);
+        drop(downcast);
+
+        // Physical VMO: form a `RefPtr<VmObject>` from `&VmObject`, drop the original so the last
+        // reference recycles through `VmObject::recycle` -> `VmObject::destroy_deferred` ->
+        // `VmObjectPhysical::destroy_deferred` -> `free_exposed`.
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _page_guard = DropGuard::new(vm_page, |page| {
+            // SAFETY: `page` was allocated via `alloc_page` above and declared before `physical`
+            // and `from_ref_phys`, so LIFO drop order guarantees the physical VMO is dropped
+            // before `page` is freed.
+            unsafe { pmm::free_page(page) };
+        });
+        let physical = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let from_ref_phys = fbl::RefPtr::from_ref(physical.vmo());
+        drop(physical);
+        expect_true!(from_ref_phys.as_paged().is_none());
+        expect_true!(from_ref_phys.as_physical().is_some());
+        expect_eq!(from_ref_phys.size(), PAGE_SIZE);
+        expect_true!(unwrap_ok!(from_ref_phys.lookup_contiguous(0, PAGE_SIZE)) == pa);
+        let _ = from_ref_phys.get_name();
+        expect_true!(VmObject::downcast_paged(from_ref_phys).is_none());
+    }
+
+    /// Tests non-final, narrowed-provenance, and chained deferred deletes.
+    #[test]
+    fn vmo_deferred_delete_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let parent = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        for _ in 0..2 {
+            let child = unwrap_ok!(parent.create_child_slice(0, PAGE_SIZE, false));
+            expect_eq!(parent.vmo().num_children(), 1);
+            let extra = child.clone();
+            drop(extra);
+            expect_eq!(parent.vmo().num_children(), 1);
+            drop(child);
+            expect_eq!(parent.vmo().num_children(), 0);
+        }
+
+        // Drop a narrowed-provenance `RefPtr::from_ref` as the final reference to exercise
+        // enclosing allocation provenance recovery through deferred deletion.
+        let from_ref = fbl::RefPtr::from_ref(parent.vmo());
+        drop(parent);
+        drop(from_ref);
+
+        // Multi-level paged slice chain (`paged_root -> paged_child -> paged_grandchild`): keep
+        // each parent alive while dropping its descendant so
+        // `VmObjectPaged::rehome_children_on_destroy` upgrades `parent` and drops `maybe_parent`
+        // inside the active deferred-delete scope.
+        {
+            let paged_root = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            let paged_child = unwrap_ok!(paged_root.create_child_slice(0, PAGE_SIZE, false));
+            let paged_grandchild = unwrap_ok!(paged_child.create_child_slice(0, PAGE_SIZE, false));
+            expect_eq!(paged_root.vmo().num_children(), 1);
+            expect_eq!(paged_child.num_children(), 1);
+            drop(paged_grandchild);
+            expect_eq!(paged_child.num_children(), 0);
+            drop(paged_child);
+            expect_eq!(paged_root.vmo().num_children(), 0);
+            drop(paged_root);
+        }
+
+        // Cascading final deletion of a multi-level physical slice chain
+        // (`root -> child -> grandchild`), where each physical slice holds a strong `RefPtr` to
+        // its parent and exercises `VmObjectPhysical::destroy_deferred` dropping `parent_ptr`
+        // inside the active deferred-delete scope.
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _page_guard = DropGuard::new(vm_page, |page| {
+            // SAFETY: `page` was allocated via `alloc_page` above, declared before the VMOs, and
+            // dropping `grandchild` below runs the missing-scope synchronous drain before
+            // `_page_guard` drops.
+            unsafe { pmm::free_page(page) };
+        });
+        let root = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let child = unwrap_ok!(root.create_child_slice(0, PAGE_SIZE, false));
+        let grandchild = unwrap_ok!(child.create_child_slice(0, PAGE_SIZE, false));
+        expect_eq!(root.vmo().num_children(), 1);
+        expect_eq!(child.num_children(), 1);
+        expect_eq!(root.ref_count().ref_count_debug(), 2);
+        expect_eq!(child.ref_count().ref_count_debug(), 2);
+        drop(root);
+        drop(child);
+        drop(grandchild);
+    }
+
+    /// Tests that `read_user` respects `TRIM_LENGTH` when straddling the end of a VMO.
+    #[test]
+    fn vmo_read_user_trim_length_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        unwrap_ok!(vmo.commit_range(0, PAGE_SIZE));
+
+        let user_memory = unwrap_some!(UserMemory::create(PAGE_SIZE_USIZE));
+        unwrap_ok!(user_memory.commit_and_map(0..PAGE_SIZE_USIZE));
+
+        let offset = PAGE_SIZE / 2;
+        let size = PAGE_SIZE_USIZE;
+        let expected_trimmed = (PAGE_SIZE - offset) as usize;
+
+        // SAFETY: Unittest runs on an initialized `THREAD_RUNNING` thread in blockable context
+        // with interrupts enabled, no locks or `ChainLockTransaction` held, no aliasing Rust
+        // references to any `DeferredDeleteScope`, and `user_memory` attaches an initialized,
+        // non-unified `Type::User` `VmAspace`.
+        let (res, actual) = unsafe {
+            vmo.read_user(
+                user_memory.user_out::<u8>(),
+                offset,
+                size,
+                VmObjectReadWriteOptions::TRIM_LENGTH,
+            )
+        };
+        expect_ok!(res);
+        expect_eq!(actual, expected_trimmed);
+
+        // SAFETY: Same blockable unittest thread context and attached user `VmAspace` as above.
+        let (res, actual) = unsafe {
+            vmo.read_user(
+                user_memory.user_out::<u8>(),
+                offset,
+                size,
+                VmObjectReadWriteOptions::NONE,
+            )
+        };
+        expect_eq!(Status::result_into_raw(res), Status::OUT_OF_RANGE.into_raw());
+        expect_eq!(actual, 0);
+
+        // SAFETY: Same blockable unittest thread context and attached user `VmAspace` as above.
+        let (res, actual) = unsafe {
+            vmo.write_user(
+                user_memory.user_in::<u8>(),
+                offset,
+                size,
+                VmObjectReadWriteOptions::TRIM_LENGTH,
+            )
+        };
+        expect_ok!(res);
+        expect_eq!(actual, expected_trimmed);
+
+        // SAFETY: Same blockable unittest thread context and attached user `VmAspace` as above.
+        let (res, actual) = unsafe {
+            vmo.write_user(
+                user_memory.user_in::<u8>(),
+                offset,
+                size,
+                VmObjectReadWriteOptions::NONE,
+            )
+        };
+        expect_eq!(Status::result_into_raw(res), Status::OUT_OF_RANGE.into_raw());
+        expect_eq!(actual, 0);
+    }
+
+    /// Tests global VMO list membership, ordering, early exit, and add/remove behavior.
+    #[test]
+    fn vmo_global_list_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _page_guard = DropGuard::new(vm_page, |page| {
+            // SAFETY: `page` was allocated via `alloc_page` above and declared before `vmo2`, so
+            // LIFO drop order guarantees `vmo2` is destroyed before `page` is freed.
+            unsafe { pmm::free_page(page) };
+        });
+
+        // Create three VMOs in sequence so they are appended oldest-to-newest.
+        let vmo1 = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let vmo2 = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let vmo3 = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        const VMO2_TEST_USER_ID: u64 = 0x564d_4f5f_474c_5354;
+        const VMO3_TEST_USER_ID: u64 = 0x564d_4f5f_5047_4433;
+        vmo2.vmo().set_user_id(VMO2_TEST_USER_ID);
+        vmo3.vmo().set_user_id(VMO3_TEST_USER_ID);
+
+        expect_true!(vmo1.vmo().in_global_list());
+        expect_true!(vmo2.vmo().in_global_list());
+        expect_true!(vmo3.vmo().in_global_list());
+
+        // Verify `for_each` visits all three VMOs once in oldest-to-newest order and preserves
+        // subtype downcasting (including enclosing subtype field access) on each `&VmObject`.
+        let mut step = 0usize;
+        let mut idx1 = None;
+        let mut idx2 = None;
+        let mut idx3 = None;
+        let mut count1 = 0usize;
+        let mut count2 = 0usize;
+        let mut count3 = 0usize;
+        let mut vmo1_is_paged = false;
+        let mut vmo2_is_physical = false;
+        let mut vmo3_is_paged = false;
+        // SAFETY: Kernel unit tests run post-`LK_INIT_LEVEL_EARLIEST` in blockable thread context
+        // with no spinlocks, no active `ChainLockTransaction`, and no `ALL_VMOS.lock` (or later
+        // lock) held. The callback only compares pointers and calls `as_paged`/`as_physical` and
+        // `size` without re-entering `ALL_VMOS.lock`, mutating the list, calling
+        // `RefPtr::from_ref`/`add_ref`, or dropping any `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    idx1 = Some(step);
+                    count1 += 1;
+                    vmo1_is_paged = vmo.as_paged().is_some_and(|p| p.size() == PAGE_SIZE);
+                } else if core::ptr::eq(vmo, vmo2.vmo()) {
+                    idx2 = Some(step);
+                    count2 += 1;
+                    vmo2_is_physical = vmo.as_physical().is_some_and(|p| p.size() == PAGE_SIZE);
+                } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                    idx3 = Some(step);
+                    count3 += 1;
+                    vmo3_is_paged = vmo.as_paged().is_some_and(|p| p.size() == PAGE_SIZE);
+                }
+                step += 1;
+                Ok(())
+            })
+        };
+        expect_ok!(res);
+        expect_eq!(count1, 1);
+        expect_eq!(count2, 1);
+        expect_eq!(count3, 1);
+        expect_true!(vmo1_is_paged);
+        expect_true!(vmo2_is_physical);
+        expect_true!(vmo3_is_paged);
+        let i1 = unwrap_some!(idx1);
+        let i2 = unwrap_some!(idx2);
+        let i3 = unwrap_some!(idx3);
+        expect_lt!(i1, i2);
+        expect_lt!(i2, i3);
+
+        // Verify early exit stops iteration immediately and propagates the error status.
+        let mut saw1 = false;
+        let mut saw2 = false;
+        let mut saw3 = false;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only compares pointers without re-entering
+        // `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    saw1 = true;
+                    return Err(Status::STOP);
+                }
+                if core::ptr::eq(vmo, vmo2.vmo()) {
+                    saw2 = true;
+                }
+                if core::ptr::eq(vmo, vmo3.vmo()) {
+                    saw3 = true;
+                }
+                Ok(())
+            })
+        };
+        expect_err!(res, Status::STOP);
+        expect_true!(saw1);
+        expect_false!(saw2);
+        expect_false!(saw3);
+
+        let mut saw1 = false;
+        let mut saw2 = false;
+        let mut saw3 = false;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only compares pointers without re-entering
+        // `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    saw1 = true;
+                } else if core::ptr::eq(vmo, vmo2.vmo()) {
+                    saw2 = true;
+                    return Err(Status::INTERNAL);
+                } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                    saw3 = true;
+                }
+                Ok(())
+            })
+        };
+        expect_err!(res, Status::INTERNAL);
+        expect_true!(saw1);
+        expect_true!(saw2);
+        expect_false!(saw3);
+
+        // Dropping `vmo2` (`VmObjectPhysical`) removes it from the global list while keeping
+        // `vmo1` and `vmo3` ordered.
+        let vmo2_addr = core::ptr::from_ref(vmo2.vmo()).addr();
+        drop(vmo2);
+
+        let mut step = 0usize;
+        let mut idx1 = None;
+        let mut idx3 = None;
+        let mut saw_dropped = false;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only inspects pointers/flags/`user_id` without
+        // re-entering `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any
+        // `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::from_ref(vmo).addr() == vmo2_addr
+                    && !vmo.is_paged()
+                    && vmo.user_id() == VMO2_TEST_USER_ID
+                {
+                    saw_dropped = true;
+                }
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    idx1 = Some(step);
+                } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                    idx3 = Some(step);
+                }
+                step += 1;
+                Ok(())
+            })
+        };
+        expect_ok!(res);
+        expect_false!(saw_dropped);
+        expect_lt!(unwrap_some!(idx1), unwrap_some!(idx3));
+
+        // Explicitly remove and re-add `vmo1` so it moves to the tail (newer than `vmo3`), using
+        // `zr::defer` so `vmo1` is always re-linked before `VmObjectPaged::destroy` runs.
+        {
+            vmo1.vmo().remove_from_global_list();
+            assert_false!(vmo1.vmo().in_global_list());
+            let _readd = zr::defer(|| {
+                // SAFETY: `assert_false!` above confirmed `vmo1` is not in the global list, no
+                // other thread can add `vmo1` concurrently, `vmo1` is pinned and live until
+                // `VmObjectPaged::destroy` removes it again, and it is fully initialized with no
+                // unsynchronized mutations.
+                unsafe {
+                    vmo1.vmo().add_to_global_list();
+                }
+            });
+            expect_true!(vmo3.vmo().in_global_list());
+
+            let mut saw1 = false;
+            let mut saw3 = false;
+            // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+            // `ChainLockTransaction` held; the callback only compares pointers without re-entering
+            // `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any `RefPtr<VmObject>`.
+            let res = unsafe {
+                VmObject::for_each(|vmo| {
+                    if core::ptr::eq(vmo, vmo1.vmo()) {
+                        saw1 = true;
+                    } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                        saw3 = true;
+                    }
+                    Ok(())
+                })
+            };
+            expect_ok!(res);
+            expect_false!(saw1);
+            expect_true!(saw3);
+        }
+
+        // After `_readd` runs, `vmo1` is back in the global list after `vmo3`.
+        expect_true!(vmo1.vmo().in_global_list());
+        let mut step = 0usize;
+        let mut idx1 = None;
+        let mut idx3 = None;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only compares pointers without re-entering
+        // `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    idx1 = Some(step);
+                } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                    idx3 = Some(step);
+                }
+                step += 1;
+                Ok(())
+            })
+        };
+        expect_ok!(res);
+        expect_lt!(unwrap_some!(idx3), unwrap_some!(idx1));
+
+        // Explicitly drop `vmo3` (`VmObjectPaged`) and verify `VmObjectPaged::destroy` ->
+        // `remove_from_global_list` unlinked it in release builds too.
+        let vmo3_addr = core::ptr::from_ref(vmo3.vmo()).addr();
+        drop(vmo3);
+
+        let mut saw1 = false;
+        let mut saw_dropped_paged = false;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only inspects pointers/flags/`user_id` without
+        // re-entering `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any
+        // `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::from_ref(vmo).addr() == vmo3_addr
+                    && vmo.is_paged()
+                    && vmo.user_id() == VMO3_TEST_USER_ID
+                {
+                    saw_dropped_paged = true;
+                }
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    saw1 = true;
+                }
+                Ok(())
+            })
+        };
+        expect_ok!(res);
+        expect_false!(saw_dropped_paged);
+        expect_true!(saw1);
+    }
+
+    /// Tests native VMO name storage, truncation, embedded NUL, uninit buffers, and copying.
+    #[test]
+    fn vmo_name_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let vmo = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            PAGE_SIZE,
+        )));
+
+        // Default name is empty.
+        expect_true!(vmo.get_name() == NameArray::EMPTY);
+
+        // Set and retrieve a normal name.
+        expect_ok!(vmo.set_name_from_bytes(b"hello-vmo"));
+        expect_true!(vmo.get_name() == NameArray::from_bytes(b"hello-vmo"));
+
+        // Embedded NUL terminates the input.
+        expect_ok!(vmo.set_name_from_bytes(b"ab\0cd"));
+        expect_true!(vmo.get_name() == NameArray::from_bytes(b"ab"));
+
+        // Input longer than `ZX_MAX_NAME_LEN - 1` is truncated and NUL-terminated.
+        let long_name = [b'x'; ZX_MAX_NAME_LEN + 8];
+        expect_ok!(vmo.set_name_from_bytes(&long_name));
+        expect_true!(vmo.get_name() == NameArray::from_bytes(&long_name));
+
+        // Exercise the name getter with an uninitialized output buffer.
+        expect_ok!(vmo.set_name_from_bytes(b"ffi"));
+
+        let mut raw_out = MaybeUninit::<NameArray<ZX_MAX_NAME_LEN>>::uninit();
+        expect_true!(vmo.get_name_into(&mut raw_out).as_bytes() == b"ffi");
+
+        {
+            ksync::lock!(let guard = vmo.lock());
+            // SAFETY: `guard` holds `vmo`'s own object lock.
+            expect_true!(unsafe { vmo.get_name_locked(guard.token()) }.as_bytes() == b"ffi");
+            let _ = guard;
+        }
+
+        // Test `copy_name_locked` (distinct VMOs and self-copy no-op).
+        let dst = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            PAGE_SIZE,
+        )));
+        {
+            ksync::lock!(
+                let src_guard = vmo.lock_ref().lock_policy_with::<CriticalMutexOrderedPolicy>(1)
+            );
+            ksync::lock!(
+                let dst_guard = dst.lock_ref().lock_policy_with::<CriticalMutexOrderedPolicy>(2)
+            );
+            // SAFETY: `src_guard` holds `vmo`'s lock and `dst_guard` holds `dst`'s lock.
+            unsafe {
+                dst.copy_name_locked(&vmo, src_guard.token());
+                vmo.copy_name_locked(&vmo, src_guard.token());
+            }
+            let _ = dst_guard;
+        }
+        expect_true!(dst.get_name() == NameArray::from_bytes(b"ffi"));
+    }
+
+    /// Tests `num_mappings`, `is_mapped_by_user`, `share_count`, and `get_maximal_mapped_range`.
+    #[test]
+    fn vmo_mapping_queries_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let vmo = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            6 * PAGE_SIZE,
+        )));
+
+        expect_eq!(vmo.num_mappings(), 0);
+        expect_false!(vmo.is_mapped_by_user());
+        expect_eq!(vmo.share_count(), 1);
+        expect_true!(vmo.get_maximal_mapped_range().is_none());
+
+        // Mapping only in the kernel aspace must report `num_mappings() == 1` and
+        // `is_mapped_by_user() == false` (exercising the non-user loop fall-through).
+        {
+            let km = unwrap_ok!(
+                unwrap_some!(VmAspace::kernel_aspace().root_vmar()).create_vm_mapping_no_overwrite(
+                    0,
+                    PAGE_SIZE_USIZE,
+                    0,
+                    crate::vm::vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING,
+                    vmo.clone(),
+                    0,
+                    ArchMmuFlags { read: true, ..Default::default() },
+                )
+            );
+            let km_guard = DropGuard::new(km.mapping, |mapping| {
+                let _ = mapping.destroy();
+            });
+            expect_eq!(vmo.num_mappings(), 1);
+            expect_false!(vmo.is_mapped_by_user());
+            expect_eq!(vmo.share_count(), 1);
+            expect_ok!(DropGuard::dismiss(km_guard).destroy());
+        }
+        expect_eq!(vmo.num_mappings(), 0);
+
+        let user1 = DropGuard::new(
+            unwrap_some!(VmAspace::create(
+                AspaceType::User,
+                &const { NameArray::from_bytes(b"vmo_map_q1") }
+            )),
+            |aspace| {
+                let _ = aspace.destroy();
+            },
+        );
+        let user2 = DropGuard::new(
+            unwrap_some!(VmAspace::create(
+                AspaceType::User,
+                &const { NameArray::from_bytes(b"vmo_map_q2") }
+            )),
+            |aspace| {
+                let _ = aspace.destroy();
+            },
+        );
+
+        let m1 = unwrap_ok!(unwrap_some!(user1.root_vmar()).create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            0,
+            vmo.clone(),
+            PAGE_SIZE,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
+        ));
+        expect_eq!(vmo.num_mappings(), 1);
+        expect_true!(vmo.is_mapped_by_user());
+        expect_eq!(vmo.share_count(), 1);
+        let (min_mapped, max_mapped) = unwrap_some!(vmo.get_maximal_mapped_range());
+        expect_eq!(min_mapped, PAGE_SIZE);
+        expect_eq!(max_mapped, 2 * PAGE_SIZE);
+
+        // Second mapping in the same user aspace: `num_mappings` increases to 2, `share_count`
+        // stays 1, and maximal mapped range spans both mappings.
+        let m2 = unwrap_ok!(unwrap_some!(user1.root_vmar()).create_vm_mapping_no_overwrite(
+            0,
+            2 * PAGE_SIZE_USIZE,
+            0,
+            0,
+            vmo.clone(),
+            3 * PAGE_SIZE,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
+        ));
+        expect_eq!(vmo.num_mappings(), 2);
+        expect_true!(vmo.is_mapped_by_user());
+        expect_eq!(vmo.share_count(), 1);
+        let (min_mapped, max_mapped) = unwrap_some!(vmo.get_maximal_mapped_range());
+        expect_eq!(min_mapped, PAGE_SIZE);
+        expect_eq!(max_mapped, 5 * PAGE_SIZE);
+
+        // Third mapping in a distinct user aspace at offset 0: `share_count` becomes 2.
+        let m3 = unwrap_ok!(unwrap_some!(user2.root_vmar()).create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            0,
+            vmo.clone(),
+            0,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
+        ));
+        expect_eq!(vmo.num_mappings(), 3);
+        expect_eq!(vmo.share_count(), 2);
+        let (min_mapped, max_mapped) = unwrap_some!(vmo.get_maximal_mapped_range());
+        expect_eq!(min_mapped, 0);
+        expect_eq!(max_mapped, 5 * PAGE_SIZE);
+
+        // Fourth mapping at the same `object_offset` (0) in `user1` exercises `MappingKey`'s
+        // pointer tiebreaker on insertion, lookup, and out-of-order removal.
+        let m4 = unwrap_ok!(unwrap_some!(user1.root_vmar()).create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            0,
+            vmo.clone(),
+            0,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
+        ));
+        expect_eq!(vmo.num_mappings(), 4);
+        expect_eq!(vmo.share_count(), 2);
+
+        unwrap_ok!(m3.mapping.destroy());
+        expect_eq!(vmo.num_mappings(), 3);
+        expect_eq!(vmo.share_count(), 1);
+        unwrap_ok!(m4.mapping.destroy());
+        unwrap_ok!(m2.mapping.destroy());
+        unwrap_ok!(m1.mapping.destroy());
+        expect_eq!(vmo.num_mappings(), 0);
+        expect_false!(vmo.is_mapped_by_user());
+        expect_eq!(vmo.share_count(), 1);
+        expect_true!(vmo.get_maximal_mapped_range().is_none());
+        expect_ok!(DropGuard::dismiss(user2).destroy());
+        expect_ok!(DropGuard::dismiss(user1).destroy());
+    }
+
+    /// Tests `debug_lookup_depth`, `is_child_observer_valid`, and `cache_op_phys`.
+    #[test]
+    fn vmo_misc_ported_methods_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // `debug_lookup_depth` on paged root (0), clone (1), grandchild clone (2), and physical
+        // (0). Commit distinct data at each level so CoW creates a real multi-level parent chain.
+        let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let root_vmo = VmObjectPaged::into_vm_object(paged);
+        expect_false!(root_vmo.is_child_observer_valid());
+        expect_eq!(root_vmo.debug_lookup_depth(), 0);
+        expect_ok!(root_vmo.write(0, b"vmo-rw-test"));
+
+        let clone = unwrap_ok!(root_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        expect_eq!(root_vmo.num_children(), 1);
+        expect_eq!(clone.debug_lookup_depth(), 1);
+        expect_ok!(clone.write(0, b"clone-write"));
+        let grandchild = unwrap_ok!(clone.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        expect_eq!(grandchild.debug_lookup_depth(), 2);
+        // Drop the intermediate `clone` before `grandchild` to exercise
+        // `rehome_children_on_destroy` popping an entry from `children_list`.
+        drop(clone);
+        expect_eq!(root_vmo.num_children(), 1);
+        drop(grandchild);
+        expect_eq!(root_vmo.num_children(), 0);
+        expect_eq!(root_vmo.debug_lookup_depth(), 0);
+
+        // Exercise `read` and `get_attributed_memory*` through `VmObject`.
+        let mut read_buf = [MaybeUninit::<u8>::uninit(); 11];
+        let read_bytes = unwrap_ok!(root_vmo.read(0, &mut read_buf));
+        expect_true!(read_bytes == b"vmo-rw-test");
+        expect_eq!(root_vmo.get_attributed_memory().uncompressed_bytes, PAGE_SIZE as usize);
+        expect_eq!(
+            root_vmo.get_attributed_memory_in_range(0, PAGE_SIZE).uncompressed_bytes,
+            PAGE_SIZE as usize
+        );
+
+        // `VmObject::cache_op_phys` across all 4 `CacheOpType` variants on an owned PMM page.
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _page_guard = DropGuard::new(vm_page, |page| {
+            // SAFETY: `page` was allocated via `alloc_page` above and is exclusively owned here.
+            unsafe { pmm::free_page(page) };
+        });
+        let phys = VmObjectPhysical::into_vm_object(unwrap_ok!(VmObjectPhysical::create(
+            pa,
+            PAGE_SIZE_USIZE,
+        )));
+        expect_eq!(phys.debug_lookup_depth(), 0);
+        expect_false!(phys.is_child_observer_valid());
+        expect_eq!(phys.get_attributed_memory().uncompressed_bytes, 0);
+        expect_err!(phys.write(0, b"x"), Status::NOT_SUPPORTED);
+
+        let mut cm = ArchVmICacheConsistencyManager::new();
+        // SAFETY: `pa` is a freshly allocated, exclusively owned, physmap-accessible PMM page of
+        // `PAGE_SIZE` bytes (aligned to the architectural cache writeback granule) with no live
+        // Rust references to its backing memory, and early CPU/cache feature init has completed.
+        unsafe {
+            VmObject::cache_op_phys(pa, PAGE_SIZE, CacheOpType::Clean, &mut cm);
+            VmObject::cache_op_phys(pa, PAGE_SIZE, CacheOpType::CleanInvalidate, &mut cm);
+            VmObject::cache_op_phys(pa, PAGE_SIZE, CacheOpType::Invalidate, &mut cm);
+            VmObject::cache_op_phys(pa, PAGE_SIZE, CacheOpType::Sync, &mut cm);
+        }
+        cm.finish();
+    }
+
+    /// Tests zero-length and oversized `read`/`write` on paged and physical VMOs.
+    #[test]
+    fn vmo_zero_length_read_write_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Paged VMO: zero-length slices must pass `is_kernel_address` via a valid kernel dummy
+        // pointer while still executing range checks in `ReadWriteInternal`.
+        let paged = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            PAGE_SIZE,
+        )));
+        let empty = unwrap_ok!(paged.read(0, &mut []));
+        expect_eq!(empty.len(), 0);
+        expect_ok!(paged.write(0, &[]));
+        let at_end = unwrap_ok!(paged.read(PAGE_SIZE, &mut []));
+        expect_eq!(at_end.len(), 0);
+        expect_ok!(paged.write(PAGE_SIZE, &[]));
+        expect_err!(paged.read(PAGE_SIZE + 1, &mut []).map(|_| ()), Status::OUT_OF_RANGE);
+        expect_err!(paged.write(PAGE_SIZE + 1, &[]), Status::OUT_OF_RANGE);
+
+        // Physical VMO: zero-length calls must return `NOT_SUPPORTED`.
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _page_guard = DropGuard::new(vm_page, |page| {
+            // SAFETY: `page` was allocated via `alloc_page` above and is exclusively owned here.
+            unsafe { pmm::free_page(page) };
+        });
+        let phys = VmObjectPhysical::into_vm_object(unwrap_ok!(VmObjectPhysical::create(
+            pa,
+            PAGE_SIZE_USIZE,
+        )));
+        expect_err!(phys.read(0, &mut []).map(|_| ()), Status::NOT_SUPPORTED);
+        expect_err!(phys.write(0, &[]), Status::NOT_SUPPORTED);
+    }
+
+    /// Tests `remove_child` via `Adoptable`, `set_child_observer`, and `on_zero_child` delivery.
+    #[test]
+    fn vmo_child_observer_and_remove_child_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let parent = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            PAGE_SIZE,
+        )));
+        expect_false!(parent.is_child_observer_valid());
+
+        let (handle, _rights) =
+            unwrap_ok!(VmObjectDispatcher::create(&parent, PAGE_SIZE, InitialMutability::Mutable));
+        expect_true!(parent.is_child_observer_valid());
+        let signals = handle.dispatcher().poll_signals();
+        expect_eq!(signals & ZX_VMO_ZERO_CHILDREN, ZX_VMO_ZERO_CHILDREN);
+
+        // Creating a child through the dispatcher clears `ZX_VMO_ZERO_CHILDREN`.
+        let real_child =
+            unwrap_ok!(handle.dispatcher().create_child(ZX_VMO_CHILD_SLICE, 0, PAGE_SIZE, false));
+        expect_eq!(parent.num_children(), 1);
+        expect_eq!(handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
+
+        // Link two standalone paged VMOs into `parent`'s child list and drop `real_child`, leaving
+        // two children managed exclusively through Rust `add_child_locked` / `remove_child`.
+        let child1 = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            PAGE_SIZE,
+        )));
+        let child2 = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            PAGE_SIZE,
+        )));
+        {
+            ksync::lock!(let mut guard = parent.child_list_lock().lock());
+            // SAFETY: `guard` holds the singleton `VmObject::ChildListLock`; `parent` and
+            // `child1`/`child2` are distinct, live, pinned `VmObjectPaged` instances not in any
+            // child list, and both children are removed below before either child or `parent` is
+            // dropped.
+            unsafe {
+                expect_false!(parent.add_child_locked(guard.as_mut().token_mut(), &child1));
+                expect_false!(parent.add_child_locked(guard.as_mut().token_mut(), &child2));
+            }
+        }
+        expect_eq!(parent.num_children(), 3);
+
+        drop(real_child);
+        expect_eq!(parent.num_children(), 2);
+        expect_eq!(handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
+
+        // Removing the first of two remaining children must NOT trigger `on_zero_child`.
+        {
+            ksync::lock!(let mut adopt = parent.child_list_lock().lock_adoptable());
+            // SAFETY: `child1` is linked in `parent`'s `children_list`.
+            unsafe {
+                parent.remove_child(&child1, adopt.as_mut());
+            }
+        }
+        expect_eq!(parent.num_children(), 1);
+        expect_eq!(handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
+
+        // Removing the last remaining child must release `ChildListLock`, acquire
+        // `CHILD_OBSERVER_LOCK`, and trigger `on_zero_child` (re-asserting
+        // `ZX_VMO_ZERO_CHILDREN`).
+        {
+            ksync::lock!(let mut adopt = parent.child_list_lock().lock_adoptable());
+            // SAFETY: `child2` is linked in `parent`'s `children_list`.
+            unsafe {
+                parent.remove_child(&child2, adopt.as_mut());
+            }
+        }
+        expect_eq!(parent.num_children(), 0);
+        let signals = handle.dispatcher().poll_signals();
+        expect_eq!(signals & ZX_VMO_ZERO_CHILDREN, ZX_VMO_ZERO_CHILDREN);
+
+        // Adding a child to an empty list returns `true` (first child), and removing it via
+        // `remove_child` restores zero children cleanly.
+        {
+            ksync::lock!(let mut guard = parent.child_list_lock().lock());
+            // SAFETY: `guard` holds the singleton `VmObject::ChildListLock`; `parent` and `child1`
+            // are distinct, live, pinned `VmObjectPaged` instances not in any child list, and
+            // `child1` is removed immediately below.
+            expect_true!(unsafe { parent.add_child_locked(guard.as_mut().token_mut(), &child1) });
+        }
+        expect_eq!(parent.num_children(), 1);
+        {
+            ksync::lock!(let mut adopt = parent.child_list_lock().lock_adoptable());
+            // SAFETY: `child1` is linked in `parent`'s `children_list`.
+            unsafe {
+                parent.remove_child(&child1, adopt.as_mut());
+            }
+        }
+        expect_eq!(parent.num_children(), 0);
+
+        // Dropping the last handle clears the child observer via `set_child_observer(null)`.
+        drop(handle);
+        expect_false!(parent.is_child_observer_valid());
+
+        // Physical VMO: dropping the last slice through `VmObject::recycle` ->
+        // `VmObjectPhysical::destroy_deferred` must also invoke `remove_child` and re-assert
+        // `ZX_VMO_ZERO_CHILDREN` on the parent dispatcher.
+        let phys_parent = VmObjectPhysical::into_vm_object(unwrap_ok!(VmObjectPhysical::create(
+            PAddr(4 * PAGE_SIZE_USIZE),
+            2 * PAGE_SIZE_USIZE,
+        )));
+        expect_false!(phys_parent.is_child_observer_valid());
+
+        let (phys_handle, _rights) = unwrap_ok!(VmObjectDispatcher::create(
+            &phys_parent,
+            2 * PAGE_SIZE,
+            InitialMutability::Mutable,
+        ));
+        expect_true!(phys_parent.is_child_observer_valid());
+        expect_eq!(
+            phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN,
+            ZX_VMO_ZERO_CHILDREN
+        );
+
+        let phys_slice1 = unwrap_ok!(phys_handle.dispatcher().create_child(
+            ZX_VMO_CHILD_SLICE,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let phys_slice2 = unwrap_ok!(phys_handle.dispatcher().create_child(
+            ZX_VMO_CHILD_SLICE,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            false,
+        ));
+        expect_eq!(phys_parent.num_children(), 2);
+        expect_eq!(phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
+
+        // Dropping the first of two slices must not trigger `on_zero_child`.
+        drop(phys_slice1);
+        expect_eq!(phys_parent.num_children(), 1);
+        expect_eq!(phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
+
+        // Dropping the final slice recycles it via `VmObject::recycle` ->
+        // `VmObjectPhysical::destroy_deferred` -> `remove_child` and re-asserts
+        // `ZX_VMO_ZERO_CHILDREN`.
+        drop(phys_slice2);
+        expect_eq!(phys_parent.num_children(), 0);
+        expect_eq!(
+            phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN,
+            ZX_VMO_ZERO_CHILDREN
+        );
+
+        drop(phys_handle);
+        expect_false!(phys_parent.is_child_observer_valid());
+    }
+
+    /// Tests `share_count` estimation past 64 aspaces and `range_change_update_mappings_locked`.
+    #[test]
+    fn vmo_share_count_overflow_and_range_change_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // `share_count` with > 64 unique user aspaces exercises the `ASPACE_BUCKETS` estimation
+        // branch.
+        const NUM_ASPACES: usize = 66;
+        let shared_vmo = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            PAGE_SIZE,
+        )));
+        {
+            let mut aspaces =
+                DropGuard::new([const { None::<RefPtr<VmAspace>> }; NUM_ASPACES], |list| {
+                    for aspace in list.into_iter().flatten() {
+                        let _ = aspace.destroy();
+                    }
+                });
+            for slot in aspaces.iter_mut() {
+                let aspace = slot.insert(unwrap_some!(VmAspace::create(
+                    AspaceType::User,
+                    &const { NameArray::from_bytes(b"vmo_share64") }
+                )));
+                let _ =
+                    unwrap_ok!(unwrap_some!(aspace.root_vmar()).create_vm_mapping_no_overwrite(
+                        0,
+                        PAGE_SIZE_USIZE,
+                        0,
+                        0,
+                        shared_vmo.clone(),
+                        0,
+                        ArchMmuFlags { user: true, read: true, ..Default::default() },
+                    ));
+            }
+            expect_eq!(shared_vmo.num_mappings(), NUM_ASPACES as u32);
+            expect_eq!(shared_vmo.share_count(), NUM_ASPACES as u32);
+
+            // Adding a second mapping in the first aspace keeps `share_count` bounded within
+            // `[64, mapping_list_len]`.
+            let first_aspace = unwrap_some!(aspaces[0].as_ref());
+            let _ =
+                unwrap_ok!(unwrap_some!(first_aspace.root_vmar()).create_vm_mapping_no_overwrite(
+                    0,
+                    PAGE_SIZE_USIZE,
+                    0,
+                    0,
+                    shared_vmo.clone(),
+                    0,
+                    ArchMmuFlags { user: true, read: true, ..Default::default() },
+                ));
+            expect_eq!(shared_vmo.num_mappings(), (NUM_ASPACES + 1) as u32);
+            let estimate = shared_vmo.share_count();
+            expect_ge!(estimate, 64);
+            expect_le!(estimate, (NUM_ASPACES + 1) as u32);
+            for aspace in DropGuard::dismiss(aspaces).into_iter().flatten() {
+                expect_ok!(aspace.destroy());
+            }
+        }
+        expect_eq!(shared_vmo.num_mappings(), 0);
+
+        // `range_change_update_mappings_locked` across `RemoveWrite`, `Unmap`, `UnmapAndHarvest`,
+        // and `DebugUnpin`.
+        let vmo = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            3 * PAGE_SIZE,
+        )));
+        expect_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
+
+        let user = DropGuard::new(
+            unwrap_some!(VmAspace::create(
+                AspaceType::User,
+                &const { NameArray::from_bytes(b"vmo_range_chg") }
+            )),
+            |aspace| {
+                let _ = aspace.destroy();
+            },
+        );
+        let rw_flags = ArchMmuFlags { user: true, read: true, write: true, ..Default::default() };
+        let m1 = unwrap_ok!(unwrap_some!(user.root_vmar()).create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            0,
+            vmo.clone(),
+            0,
+            rw_flags,
+        ));
+        let m2 = unwrap_ok!(unwrap_some!(user.root_vmar()).create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            0,
+            vmo.clone(),
+            PAGE_SIZE,
+            rw_flags,
+        ));
+        let m3 = unwrap_ok!(unwrap_some!(user.root_vmar()).create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            0,
+            vmo.clone(),
+            2 * PAGE_SIZE,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
+        ));
+        expect_ok!(m1.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
+        expect_ok!(m2.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
+
+        let (_, m1_flags) = unwrap_ok!(user.arch_aspace().query(m1.base));
+        expect_true!(m1_flags.write);
+        let (_, m2_flags) = unwrap_ok!(user.arch_aspace().query(m2.base));
+        expect_true!(m2_flags.write);
+
+        // `RemoveWrite` on `[0, PAGE_SIZE)` strips write permission from `m1` only.
+        {
+            ksync::lock!(let guard = vmo.lock());
+            // SAFETY: `guard` holds `vmo`'s lock, range is page-aligned and non-zero, and `user`
+            // is an unused test aspace with no concurrent accesses or live Rust references.
+            unsafe {
+                vmo.range_change_update_mappings_locked(
+                    guard.token(),
+                    0,
+                    PAGE_SIZE,
+                    RangeChangeOp::RemoveWrite.as_change(),
+                );
+            }
+        }
+        if let Ok((_, flags)) = user.arch_aspace().query(m1.base) {
+            expect_false!(flags.write);
+        }
+        let (_, m2_flags) = unwrap_ok!(user.arch_aspace().query(m2.base));
+        expect_true!(m2_flags.write);
+
+        // `Unmap` on `[0, PAGE_SIZE)` unmaps `m1` while leaving `m2` mapped.
+        {
+            ksync::lock!(let guard = vmo.lock());
+            // SAFETY: `guard` holds `vmo`'s lock, range is page-aligned and non-zero, and `user`
+            // is an unused test aspace with no concurrent accesses or live Rust references.
+            unsafe {
+                vmo.range_change_update_mappings_locked(
+                    guard.token(),
+                    0,
+                    PAGE_SIZE,
+                    RangeChangeOp::Unmap.as_change(),
+                );
+            }
+        }
+        expect_err!(user.arch_aspace().query(m1.base).map(|_| ()), Status::NOT_FOUND);
+        expect_ok!(user.arch_aspace().query(m2.base).map(|_| ()));
+
+        // `UnmapAndHarvest` on `[PAGE_SIZE, 2 * PAGE_SIZE)` unmaps `m2`'s committed PMM page.
+        {
+            ksync::lock!(let guard = vmo.lock());
+            // SAFETY: `guard` holds `vmo`'s lock, range is page-aligned and non-zero, `m2` maps a
+            // committed PMM-managed page, and `user` is an unused test aspace.
+            unsafe {
+                vmo.range_change_update_mappings_locked(
+                    guard.token(),
+                    PAGE_SIZE,
+                    PAGE_SIZE,
+                    RangeChangeOp::UnmapAndHarvest.as_change(),
+                );
+            }
+        }
+        expect_err!(user.arch_aspace().query(m2.base).map(|_| ()), Status::NOT_FOUND);
+
+        // Map the shared zero page into `m3` via a read-only soft fault, then verify `Unmap`
+        // unmaps it and `DebugUnpin` runs cleanly.
+        // SAFETY: `user` is an unused user aspace, and this kernel unittest runs on an initialized
+        // `Thread` in blockable thread context (`!blocking_disallowed()`) with interrupts enabled,
+        // no locks or `ChainLockTransaction` held, and no aliasing references to any installed
+        // `DeferredDeleteScope`.
+        expect_ok!(unsafe { user.soft_fault(m3.base, pf_flag::USER) });
+        expect_ok!(user.arch_aspace().query(m3.base).map(|_| ()));
+        {
+            ksync::lock!(let guard = vmo.lock());
+            // SAFETY: `guard` holds `vmo`'s lock, range is page-aligned and non-zero, `m3` maps
+            // only the shared zero page in `[2 * PAGE_SIZE, 3 * PAGE_SIZE)`, and `user` is unused.
+            unsafe {
+                vmo.range_change_update_mappings_locked(
+                    guard.token(),
+                    2 * PAGE_SIZE,
+                    PAGE_SIZE,
+                    RangeChangeOp::Unmap.as_change(),
+                );
+                vmo.range_change_update_mappings_locked(
+                    guard.token(),
+                    2 * PAGE_SIZE,
+                    PAGE_SIZE,
+                    RangeChangeOp::DebugUnpin.as_change(),
+                );
+            }
+        }
+        expect_err!(user.arch_aspace().query(m3.base).map(|_| ()), Status::NOT_FOUND);
+
+        unwrap_ok!(m3.mapping.destroy());
+        unwrap_ok!(m2.mapping.destroy());
+        unwrap_ok!(m1.mapping.destroy());
+        expect_ok!(DropGuard::dismiss(user).destroy());
+    }
+}

@@ -1,0 +1,26 @@
+# Copyright 2017 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+declare_args() {
+  # LINT.IfChange(lto)
+
+  # Number of parallel ThinLTO jobs.
+  thinlto_jobs = 8
+
+  # ThinLTO cache directory path.
+  thinlto_cache_dir = rebase_path("$root_out_dir/thinlto-cache", root_build_dir)
+
+  # Whether to enable -ffat-lto-objects in LTO builds.
+  # https://llvm.org/docs/FatLTO.html
+  fat_lto_objects = true
+
+  # LINT.ThenChange(//build/bazel/BUILD.gn:lto)
+}
+
+# Whether FatLTO objects are actually enabled in the current toolchain context.
+# Currently, FatLTO requires Clang on non-kernel ELF targets (non-EFI Fuchsia
+# and Linux).
+# TODO(https://fxbug.dev/340553826): Add FatLTO support for Mach-O and COFF
+# file formats.
+use_fat_lto_objects = fat_lto_objects && !is_gcc && !is_kernel && is_elf

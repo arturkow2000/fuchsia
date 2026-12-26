@@ -1,0 +1,16 @@
+{
+    "policy_exceptions": {
+        "AllLicenseTextsMustBeRecognized": [
+            {
+                "bug": "b/585200385",
+                "description": "Android platform LICENSE/NOTICE files with unrecognized license text.",
+                "paths": [
+                    "prebuilt/third_party/android/aemu/release-gfxstream/linux-x64/LICENSE",
+                    "prebuilt/third_party/android/aemu/release/linux-x64/LICENSE",
+                    "third_party/android/platform/bionic/tools/NOTICE",
+                    "third_party/android/platform/external/aac/src/NOTICE"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,5 @@
+-- asm
+stb [%r10], 0
+exit
+-- error
+at PC 0: stack access out of bounds

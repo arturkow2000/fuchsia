@@ -1,0 +1,38 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+group("inspect") {
+  deps = [
+    "contrib",
+    "derive",
+    "format/rust",
+    "ringbuffer/format/rust",
+    "ringbuffer/reader/rust",
+    "ringbuffer/rust",
+    "ringbuffer/rust/bench:build-only",
+    "runtime/rust",
+    "rust",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    "contrib:tests",
+    "format/rust:tests",
+    "ringbuffer/format/rust:tests",
+    "ringbuffer/reader/rust:tests",
+    "ringbuffer/rust:tests",
+    "runtime/rust:tests",
+    "rust:tests",
+  ]
+}
+
+group("benchmarks") {
+  testonly = true
+  deps = [
+    "ringbuffer/rust:benchmarks",
+    "rust:benchmarks",
+  ]
+}

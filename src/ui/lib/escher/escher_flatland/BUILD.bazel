@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "meta/escher_flatland.shard",
+    includes = [
+        "//sdk/lib/trace:use.shard",
+        "//src/lib/vulkan/swapchain:VkLayer_image_pipe_swapchain.shard",
+    ],
+    shard = "meta/escher_flatland.shard.cml",
+    visibility = [
+        "//src/ui/examples/escher-flatland:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+fx_cc_library(
+    name = "escher_flatland",
+    srcs = ["escher_flatland.cc"],
+    hdrs = ["escher_flatland.h"],
+    # TODO(https://fxbug.dev/570694755): In GN, -Wno-extra-semi is inherited
+    # via transitive public_configs from //src/ui/lib/escher deps; preserve in
+    # Bazel.
+    copts = ["-Wno-extra-semi"],
+    implementation_deps = ["//src/ui/lib/escher:hack_filesystem"],
+    # Uses unguarded Fuchsia FIDL/Zircon headers and Fuchsia-only Vulkan/Escher
+    # deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/examples/escher-flatland:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/vulkan:vulkan_validation_layers",
+        "//src/lib/vulkan/swapchain:image_pipe_swapchain_layer",
+        "//src/ui/lib/escher",
+    ],
+    alwayslink = True,
+)

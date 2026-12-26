@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+_LIBRARIES = [
+    "//src/testing/end_to_end/honeydew",
+    "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    "//third_party/mobly",
+]
+
+host_py_test(
+    name = "android_requirements_test",
+    testonly = True,
+    srcs = ["android_requirements_test.py"],
+    deps = _LIBRARIES,
+)
+
+host_py_test(
+    name = "fuchsia_base_test_test",
+    testonly = True,
+    srcs = ["fuchsia_base_test_test.py"],
+    deps = _LIBRARIES,
+)
+
+host_py_test(
+    name = "fuchsia_base_test_requirements_test",
+    testonly = True,
+    srcs = ["fuchsia_base_test_requirements_test.py"],
+    deps = _LIBRARIES,
+)
+
+host_py_test(
+    name = "requirements_test",
+    testonly = True,
+    srcs = ["requirements_test.py"],
+    deps = _LIBRARIES,
+)
+
+host_py_test(
+    name = "fuchsia_base_test_android_diagnostics_test",
+    testonly = True,
+    srcs = ["fuchsia_base_test_android_diagnostics_test.py"],
+    deps = _LIBRARIES,
+)

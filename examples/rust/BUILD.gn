@@ -1,0 +1,13 @@
+# Copyright 2018 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+group("rust") {
+  testonly = true
+  deps = [ ":hermetic_tests" ]
+}
+
+group("hermetic_tests") {
+  testonly = true
+  deps = [ "dylib:hermetic_tests" ]
+}

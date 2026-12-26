@@ -1,0 +1,122 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+source_set("object") {
+  sources = [ "clock_transformation_layout_check.cc" ]
+  deps = [
+    ":object-rs",
+    "//zircon/kernel/dev/iommu",
+    "//zircon/kernel/hypervisor",
+    "//zircon/kernel/lib/arch",
+    "//zircon/kernel/lib/fasttime:headers",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/page",
+    "//zircon/system/ulib/zx",
+  ]
+  if (current_cpu == "arm64") {
+    deps += [ "//zircon/kernel/dev/iommu/arm_smmu" ]
+  }
+}
+
+kernel_rust_mod("object-rs") {
+  sources = [
+    "buffer_chain.rs",
+    "bus_transaction_initiator_dispatcher.rs",
+    "channel_dispatcher.rs",
+    "clock_dispatcher.rs",
+    "counter_dispatcher.rs",
+    "diagnostics.rs",
+    "dispatcher.rs",
+    "event_dispatcher.rs",
+    "event_pair_dispatcher.rs",
+    "exception.rs",
+    "exception_dispatcher.rs",
+    "exceptionate.rs",
+    "executor.rs",
+    "fifo_dispatcher.rs",
+    "futex_context.rs",
+    "guest_dispatcher.rs",
+    "handle.rs",
+    "handle_table.rs",
+    "interrupt_dispatcher.rs",
+    "interrupt_event_dispatcher.rs",
+    "io_buffer_dispatcher.rs",
+    "io_buffer_shared_region_dispatcher.rs",
+    "iommu_dispatcher.rs",
+    "job_dispatcher.rs",
+    "job_policy.rs",
+    "log_dispatcher.rs",
+    "mbuf.rs",
+    "memory_watchdog.rs",
+    "message_packet.rs",
+    "msi_allocation.rs",
+    "msi_dispatcher.rs",
+    "msi_interrupt_dispatcher.rs",
+    "object.rs",
+    "pager_dispatcher.rs",
+    "pager_proxy.rs",
+    "pinned_memory_token_dispatcher.rs",
+    "port_dispatcher.rs",
+    "process_dispatcher.rs",
+    "profile_dispatcher.rs",
+    "resource.rs",
+    "resource_dispatcher.rs",
+    "root_job_observer.rs",
+    "sampler_dispatcher.rs",
+    "signal_observer.rs",
+    "singleton.rs",
+    "socket_dispatcher.rs",
+    "stream_dispatcher.rs",
+    "suspend_token_dispatcher.rs",
+    "thread_dispatcher.rs",
+    "thread_state.rs",
+    "timer_dispatcher.rs",
+    "user_handles.rs",
+    "vcpu_dispatcher.rs",
+    "virtual_interrupt_dispatcher.rs",
+    "vm_address_region_dispatcher.rs",
+    "vm_object_dispatcher.rs",
+    "wait_signal_observer.rs",
+  ]
+
+  deps = [
+    "//sdk/rust/iob",
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/bitrs",
+    "//src/lib/kalloc",
+    "//src/lib/kprint",
+    "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/lockdep/rust:lockdep",
+    "//src/lib/zr",
+    "//third_party/rust_crates:paste",
+    "//third_party/rust_crates:pin-init",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/dump:dump-rs",
+    "//zircon/kernel/lib/fbl:gparena",
+    "//zircon/kernel/lib/flow-id",
+    "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/page_cache:page_cache-rs",
+    "//zircon/kernel/lib/range_check:range_check_rs",
+    "//zircon/kernel/lib/relaxed_atomic:relaxed_atomic-rs",
+    "//zircon/kernel/lib/return_abi",
+    "//zircon/kernel/lib/wake-vector:wake-vector-rs",
+    "//zircon/system/ulib/affine/rust:affine",
+    "//zircon/system/ulib/concurrent/rust:concurrent",
+    "//zircon/system/ulib/fbl/rust:fbl",
+    "//zircon/system/ulib/pretty/rust:pretty",
+    "//zircon/system/ulib/region-alloc/rust:region-alloc",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}

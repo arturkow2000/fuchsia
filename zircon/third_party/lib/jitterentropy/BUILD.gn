@@ -1,0 +1,47 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/cpp/library_headers.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+library_headers("headers") {
+  headers = [ "lib/jitterentropy/jitterentropy.h" ]
+}
+
+kernel_rust_mod("jitterentropy-rs") {
+  visibility = [ ":*" ]
+  sources = [ "jitterentropy.rs" ]
+  if (current_cpu == "x64") {
+    deps = [ "//zircon/kernel/lib/arch:arch-rs" ]
+  }
+}
+
+static_library("jitterentropy") {
+  public_deps = [ ":headers" ]
+  sources = [ "jitterentropy-base.c" ]
+  include_dirs = [ "arch" ]
+  deps = [ ":jitterentropy-rs" ]
+
+  # According to its documentation, jitterentropy must be compiled at
+  # optimization level -O0.
+  #
+  # TODO(https://fxbug.dev/42098975): Test the code generated at various optimization
+  # levels. If there is a significant difference in entropy quality,
+  # replace the relevant C code by assembly code to protect against future
+  # compiler changes.
+  configs -= [ "//build/config:default_optimize" ]
+  configs += [
+    ":config",
+    "//build/config:optimize_none",
+  ]
+  configs += [ "//build/config:Wno-conversion" ]
+}
+
+config("config") {
+  visibility = [ ":*" ]
+  cflags = [
+    # The original Makefile also specifies -fwrapv.
+    "-fwrapv",
+  ]
+}

@@ -1,0 +1,47 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+use crate::object::{EventDispatcher, EventPairDispatcher, HandleValue, ProcessDispatcher};
+use debug::ltracef;
+use syscalls_macro::syscall;
+use zx_status::Status;
+use zx_types::{ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR};
+
+const LOCAL_TRACE: u32 = 0;
+
+// `test.rs` also calls `sys_event_create`, so mark it `#[inline]` to keep it inlined into
+// `entry_event_create` like single-caller syscalls (avoiding an extra call).
+#[syscall]
+#[inline]
+pub fn sys_event_create(options: u32) -> Result<HandleValue, Status> {
+    ltracef!("options {:#x}\n", options);
+
+    if options != 0 {
+        return Err(Status::INVALID_ARGS);
+    }
+
+    ProcessDispatcher::with_current(|up| up.enforce_basic_policy(ZX_POL_NEW_EVENT))?;
+
+    let (kernel_handle, rights) = EventDispatcher::create()?;
+    let user_handle = kernel_handle.make_and_add_handle(rights)?;
+    Ok(user_handle)
+}
+
+#[syscall]
+pub fn sys_eventpair_create(options: u32) -> Result<(HandleValue, HandleValue), Status> {
+    ltracef!("options {:#x}\n", options);
+
+    if options != 0 {
+        return Err(Status::INVALID_ARGS);
+    }
+
+    ProcessDispatcher::with_current(|up| up.enforce_basic_policy(ZX_POL_NEW_EVENTPAIR))?;
+
+    let (handle0, handle1, rights) = EventPairDispatcher::create()?;
+    let user_handle0 = handle0.make_and_add_handle(rights)?;
+    let user_handle1 = handle1.make_and_add_handle(rights)?;
+    Ok((user_handle0, user_handle1))
+}

@@ -1,0 +1,34 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("scripts") {
+  testonly = true
+
+  deps = [ ":tests" ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//scripts/..." ]
+}
+
+# Included only by //src/tests/end_to_end:workbench_x64_stable_tests (blocking
+# workbench.x64 presubmit). Only add stable workbench.x64 tests here.
+bazel_test_suite("bazel_workbench_x64_stable_tests") {
+  visibility = [ "//src/tests/end_to_end:*" ]
+  tests = [ "//scripts/lib/ffx_cmd:ffx_cmd_inspect_e2e_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":bazel_tests",
+    "debug:tests($host_toolchain)",
+    "fxtest:tests",
+    "lib:tests",
+    "shac/tests($host_toolchain)",
+  ]
+}

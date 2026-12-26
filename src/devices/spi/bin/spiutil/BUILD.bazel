@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "spiutil",
+    srcs = ["spiutil.cc"],
+    deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/spi",
+    ],
+)
+
+fx_packaged_binary(
+    name = "spiutil_packaged",
+    binary = ":spiutil",
+    binary_name = "spiutil",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

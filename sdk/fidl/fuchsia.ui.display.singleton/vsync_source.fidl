@@ -1,0 +1,63 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library fuchsia.ui.display.singleton;
+
+using zx;
+
+@available(added=NEXT)
+@discoverable
+closed protocol VsyncSource {
+    /// Enables or disables receiving `OnVsync` for the given display.
+    ///
+    /// The client receives `OnVsync` callbacks iff this function is called with `enabled=true`.
+    /// Calling this with `enabled=false` stops generating callbacks. Note that there may be a
+    /// race with a server receiving this and extra `OnVsync` may be received.
+    ///
+    /// By default, the listener is assumed to have called `enabled=false`.
+    strict SetVsyncEnabled(struct {
+        enabled bool;
+    });
+
+    /// Notifies the client that a vsync event has occurred.
+    strict -> OnVsync(struct {
+        /// The time when the VSync occurred.
+        ///
+        /// The accuracy of this timestamp depends on the display hardware.
+        timestamp zx.Time;
+    });
+
+    // TODO(https://fxbug.dev/593202974): Evaluate low-rate periodic idle
+    // sampling for HWC3 `GetDisplayKnownVsyncSample` on VRR displays.
+
+    /// Returns the most recently known VSync timestamp and estimated VSync
+    /// period, regardless of whether `OnVsync` notifications are currently
+    /// enabled.
+    ///
+    /// On both fixed-rate and VRR displays, `timestamp` reflects the most
+    /// recently observed hardware VSync tick or frame-latch edge. On
+    /// fixed-rate displays (continuous hardware VSync ticks), while the
+    /// display is powered on, owned, and not throttled, the age of `timestamp`
+    /// is bounded by approximately one refresh period (plus delivery latency)
+    /// and `vsync_period` is continuously smoothed. On VRR displays (on-demand
+    /// hardware VSync ticks), hardware VSync ticks are disabled while no
+    /// `VsyncSource` client enables them, so `timestamp` may be stale while
+    /// idle, while `vsync_period` is updated from both observed VSync ticks
+    /// and hardware frame-latch edges.
+    ///
+    /// Returns `ZX_ERR_UNAVAILABLE` if no display is attached or no VSync tick
+    /// or frame-latch edge has been observed yet.
+    strict GetLastVsync() -> (struct {
+        /// The monotonic time when the most recent observed hardware VSync
+        /// tick or frame-latch edge occurred.
+        ///
+        /// Guaranteed to be non-negative (`>= 0`).
+        timestamp zx.InstantMono;
+        /// The display's current estimated VSync period, initialized from the
+        /// display's configured refresh rate and smoothed over a sliding
+        /// window of recent observed VSync intervals.
+        ///
+        /// Guaranteed to be strictly positive (`> 0`).
+        vsync_period zx.DurationMono;
+    }) error zx.Status;
+};

@@ -1,0 +1,127 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "init-test-dml",
+    dml = "meta/init-test.dml",
+    driver_name = "init-test",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "init-test.bindbc",
+    dml = ":init-test-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver",
+    srcs = ["init-test.cc"],
+    output_name = "init-test",
+    deps = [
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "component",
+    dml = ":init-test-dml",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+rustc_test(
+    name = "init-test",
+    srcs = ["test.rs"],
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+    ],
+)
+
+fx_unittest_component(
+    name = "init-test-component",
+    binary = ":init-test",
+    component_name = "ddk-init-test",
+)
+
+fx_unittest_component(
+    name = "init-test-rustdm-component",
+    binary = ":init-test",
+    component_name = "ddk-init-test-rustdm",
+)
+
+fx_package(
+    name = "package",
+    package_name = "ddk-init-test",
+    testonly = True,
+    components = [
+        ":component",
+        "//src/devices/misc/drivers/test-parent",
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":init-test-component"],
+)
+
+fx_test(
+    name = "ddk-init-test-test",
+    max_log_severity = "ERROR",
+    package = ":package",
+)
+
+fx_package(
+    name = "package-rust",
+    package_name = "ddk-init-test-rustdm",
+    testonly = True,
+    components = [
+        ":component",
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//src/devices/misc/drivers/test-parent",
+    ] + DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":init-test-rustdm-component"],
+)
+
+fx_test(
+    name = "ddk-init-test-rustdm-test",
+    max_log_severity = "ERROR",
+    package = ":package-rust",
+)

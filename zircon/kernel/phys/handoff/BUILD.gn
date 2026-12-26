@@ -1,0 +1,165 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+import("//build/zircon/zircon_cpu.gni")
+import("//zircon/kernel/kernel_bindgen_crate.gni")
+import("//zircon/kernel/kernel_rust_crate.gni")
+
+library_headers("headers") {
+  headers = [
+    "phys/handoff/$zircon_cpu/handoff.h",
+    "phys/handoff/$zircon_cpu/heap.h",
+    "phys/handoff/boot-constants.h",
+    "phys/handoff/handoff.h",
+    "phys/handoff/heap.h",
+    "phys/handoff/ptr.h",
+    "phys/handoff/zircon-abi-spec.h",
+  ]
+
+  public_deps = [
+    "//zircon/kernel/lib/ktl:headers",
+    "//zircon/kernel/lib/libc:headers",
+
+    # <phys/handoff/arm64/handoff.h> has #include
+    # <lib/zbi-format/driver-config.h>.
+    # <phys/handoff/riscv64/handoff.h> has #include
+    # <lib/zbi-format/driver-config.h>.
+    # <phys/handoff/boot-constants.h> has #include <lib/zbi-format/reboot.h>.
+    # <phys/handoff/handoff.h> has #include <lib/zbi-format/board.h>.
+    "//sdk/lib/zbi-format",
+
+    # <phys/handoff/handoff.h> has #include <lib/arch/ticks.h>.
+    # <phys/handoff/riscv64/handoff.h> has #include
+    # <lib/arch/riscv64/feature.h>.
+    "//zircon/kernel/lib/arch:headers",
+
+    # <phys/handoff/handoff.h> has #include <lib/memalloc/range.h>.
+    "//zircon/kernel/phys/lib/memalloc:range.headers",
+
+    # <phys/handoff/handoff.h> has #include <lib/uart/all.h>.
+    "//zircon/system/ulib/uart",
+
+    # <phys/handoff/handoff.h> has #include <lib/crypto/entropy_pool.h>.
+    "//zircon/kernel/lib/crypto:crypto-entropy-src.headers",
+
+    # <phys/handoff/handoff.h> has #include <lib/elfldltl/layout.h>.
+    "//src/lib/elfldltl:headers",
+
+    # <phys/handoff/handoff.h> has #include <lib/stdbind/optional.h>.
+    # <phys/handoff/arm64/handoff.h> has #include <lib/stdbind/optional.h>.
+    # <phys/handoff/riscv64/handoff.h> has #include <lib/stdbind/optional.h>.
+    "//src/lib/stdbind:headers",
+  ]
+
+  if (current_cpu == "arm64") {
+    public_deps += [
+      # <phys/handoff/arm64/handoff.h> has #include <lib/boot-options/arm64.h>.
+      "//zircon/kernel/lib/boot-options:headers",
+    ]
+  }
+}
+
+source_set("handoff") {
+  public_deps = [ ":headers" ]
+}
+
+# The bindgen-generated definitions of the C++ hand-off types. These are used
+# only by :handoff-rs, to check the layouts of its hand-maintained definitions
+# of the same types.
+kernel_bindgen_crate("handoff-bindings") {
+  visibility = [ ":*" ]
+
+  notice_year = "2026"
+
+  cpp = true
+  headers = [
+    "include/phys/handoff/boot-constants.h",
+    "include/phys/handoff/handoff.h",
+    "include/phys/handoff/zircon-abi-spec.h",
+  ]
+  non_rust_deps = [ ":handoff" ]
+
+  # The layout of PhysHandoff is compilation-dependent and very load-bearing,
+  # so these tests represent an important regression stop against drift.
+  layout_tests = true
+
+  # It's a big struct and so explicit padding can make it difficult to inspect.
+  explicit_padding = false
+
+  # No functions needed at this time.
+  function_blocklist = [ ".*" ]
+
+  type_allowlist = [
+    "BootConstants",
+    "PhysHandoff",
+    "ZirconAbiSpec",
+    "ZirconAbiSpec::Stack",
+  ]
+
+  # This is a ktl::string_view that only physboot uses.
+  var_blocklist = [ "ZirconAbiSpec::kDebugBootSpinVariable" ]
+
+  # bindgen cannot faithfully model C++ templates, so each instantiation of one
+  # is treated as a blob of the right size and alignment - which is all that
+  # the layout checks in :handoff-rs need of a member.
+  opaque_types = [
+    "PhysHandoffPtr",
+    "PhysHandoffSpan",
+    "PhysHandoffString",
+    "crypto::.*",
+    "elfldltl::.*",
+    "std::.*",
+    "stdbind::.*",
+    "uart::.*",
+  ]
+
+  # Always better.
+  rustified_enum = [ ".*" ]
+
+  expect_lints = [
+    "non_camel_case_types",
+    "non_upper_case_globals",
+  ]
+
+  raw_lines = [ "#![no_std]" ]
+
+  replacements = [
+    # Drop "k" prefixes since that's a C++-ism that doesn't help with
+    # readability on the Rust side.
+    [
+      "\bk([A-Z0-9])",
+      "\\1",
+    ],
+  ]
+}
+
+kernel_rust_crate("handoff-rs") {
+  crate_name = "phys-handoff"
+  sources = [
+    "src/arm64.rs",
+    "src/boot_constants.rs",
+    "src/layout.rs",
+    "src/lib.rs",
+    "src/ptr.rs",
+    "src/riscv64.rs",
+    "src/x86.rs",
+    "src/zircon_abi_spec.rs",
+  ]
+  deps = [
+    ":handoff-bindings",
+    "//sdk/rust/zbi",
+    "//src/lib/kprint",
+    "//src/lib/stdbind:stdbind-rs",
+    "//src/lib/zr",
+    "//third_party/rust_crates:bitflags",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/crypto:entropy-pool-rs",
+    "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
+    "//zircon/system/ulib/region-alloc/rust:region-alloc",
+  ]
+}

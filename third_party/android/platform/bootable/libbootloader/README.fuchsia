@@ -1,0 +1,13 @@
+Name: libbootloader
+URL: https://android.googlesource.com/platform/bootable/libbootloader/
+Revision: b5c99964b58cb360eea7b68d13566342d2465f0f
+Security Critical: yes
+
+License: Apache-2.0, BSD-2-Clause-Patent
+License File: src/LICENSES/Apache-2.0.txt
+License File: src/LICENSES/BSD-2-Clause-Patent.txt
+License File: src/gbl/licensing/LICENSE
+License File: src/libxbc/COPYING
+
+Description:
+  Android Generic Bootloader (GBL) and boot libraries, including libabr.

@@ -1,0 +1,15 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/fidl/fidl.gni")
+
+# Kept only for //tools/fidl/fidlgen_python/tests:fidlgen_python_const_test
+# until GN FIDL tests are retired. All golden testdata libraries live in
+# BUILD.bazel.
+fidl("test.constants") {
+  testonly = true
+  sources = [ "constants.test.fidl" ]
+  public_deps = [ "//zircon/vdso/zx" ]
+  visibility = [ "//tools/fidl/fidlgen_python/tests:*" ]
+}

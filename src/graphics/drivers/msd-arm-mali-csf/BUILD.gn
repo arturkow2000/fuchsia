@@ -1,0 +1,11 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Bridged in GN for `//src/graphics/bundles:drivers`.
+bazel_fuchsia_package("msd-arm-mali-csf") {
+  bazel_config = "fuchsia_platform"
+  bazel_target = ":package"
+}

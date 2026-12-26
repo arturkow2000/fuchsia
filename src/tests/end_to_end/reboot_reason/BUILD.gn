@@ -1,0 +1,12 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("reboot_reason_test") {
+  tests = [ "//src/tests/end_to_end/reboot_reason:reboot_reason_test" ]
+  test_kinds = [ "e2e" ]
+}

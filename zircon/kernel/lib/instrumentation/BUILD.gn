@@ -1,0 +1,99 @@
+# Copyright 2019 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//build/cpp/library_headers.gni")
+import("//build/toolchain/toolchain_environment.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+group("instrumentation") {
+  public_deps = [ ":headers" ]
+
+  if (toolchain_environment == "kernel") {
+    deps = [
+      ":instrumentation-rs",
+      ":profile",
+      "asan",
+    ]
+  }
+}
+
+library_headers("headers") {
+  headers = []
+}
+
+group("tests") {
+  testonly = true
+}
+
+group("boot_tests") {
+  testonly = true
+}
+
+if (is_kernel) {
+  is_sancov = toolchain_variant.tags + [ "sancov" ] - [ "sancov" ] !=
+              toolchain_variant.tags
+
+  kernel_rust_mod("instrumentation-rs") {
+    sources = [
+      "debugdata.rs",
+      "kernel_mapped_vmo.rs",
+      "memory_profile.rs",
+      "mod.rs",
+      "profile.rs",
+      "profile_ffi.rs",
+      "sancov.rs",
+      "vmo.rs",
+    ]
+    deps = [
+      "asan:asan-rs",
+      "//sdk/rust/zx-status",
+      "//sdk/rust/zx-types",
+      "//src/lib/kprint",
+      "//src/lib/lazy_init:lazy_init_rs",
+      "//src/lib/zr",
+      "//zircon/kernel/lib/heap:heap-rs",
+      "//zircon/kernel/lib/page:page-rs",
+      "//zircon/system/ulib/fbl/rust:fbl",
+    ]
+
+    if (is_sancov) {
+      deps += [ "//zircon/kernel/lib/init:init_rust" ]
+    }
+
+    # The ubsan runtime is only compiled in when ubsan is enabled: see
+    # `mod ubsan` in mod.rs.
+    if (is_ubsan) {
+      deps += [ "ubsan:ubsan-rs" ]
+    }
+    test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+  }
+
+  group("kernel-tests") {
+    testonly = true
+    deps = [ "test:tests" ]
+  }
+
+  group("phys-tests") {
+    testonly = true
+  }
+
+  source_set("profile") {
+    sources = [
+      "profile_ffi.cc",
+      "profile_ffi.h",
+    ]
+    deps = [
+      "//src/lib/llvm-profdata",
+      "//zircon/kernel/lib/ktl",
+    ]
+    defines = []
+    if (is_pecoff) {
+      # TODO(https://fxbug.dev/440394989) Support calling convention predefine
+      # upstream for uefi triple.
+      defines += [ "__MSVC_X86_64_CC__" ]
+    }
+  }
+}
